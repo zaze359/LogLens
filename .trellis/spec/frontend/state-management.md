@@ -86,12 +86,35 @@ store.result = result
 - `requestSeq` guards queries and paging. `loadMore` additionally checks that the entry count
   has not changed since the request started.
 - `findSeq` guards search-hit requests (`runFind`).
+- `clearEpoch` guards the "clear captured logs" reset: it invalidates every in-flight
+  request that could land data into the just-cleared view.
 - Switching tabs increments `requestSeq`, making in-flight responses from the previous tab
   unlandable.
 - Both `pollInBackground` and the visible tab's `syncStream` use the same per-tab `polling`
   boolean, so a slow poll cannot stack another one.
 
 Do not add an async store mutation without one of these guards.
+
+### Reset guards must cover every derived path
+
+A reset/clear action is not done once the obvious query is guarded: **every** async path that
+can write into the cleared view needs the same token check before landing, including the
+derived and secondary ones. Missing any one of them lets a slower pre-reset response restore
+the exact data the reset removed — the user sees "cleared, then it came back".
+
+Checklist when adding a reset token (learned from the live-log clear implementation):
+
+- the primary query (`refresh`) and the incremental append (`appendNewMatches`);
+- paged loads (`loadMore`) — a length-only guard fails when the reset emptied the list and
+  the in-flight page started at offset 0;
+- timeline / facet requests (`refreshTimeline`) that write their own slice of the view;
+- live-stream polls (`syncStream`), **including the catch branch**: a poll that errors because
+  of the reset must not be read as "capture ended" and stop a still-running stream;
+- the reset action's own success/error handling (an older reset must not overwrite a newer
+  state or raise a stale error).
+
+Rule of thumb: grep for every `store.<slice> =` assignment reachable from an `await`, then make
+sure each one is behind the reset token. Guarding only where the reset *starts* is not enough.
 
 ---
 

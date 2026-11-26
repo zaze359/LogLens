@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "后端质量检查：锁不嵌套、测试覆盖、统计累计语义"}
+{"file": ".trellis/spec/frontend/quality-guidelines.md", "reason": "前端验收命令与检查清单（vue-tsc、无 scoped 样式、异步变更带 token）"}
+{"file": ".trellis/spec/frontend/state-management.md", "reason": "核对 clearEpoch 守卫是否覆盖所有在途 poll/query 落地路径，含 catch 分支"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "核对前后端 generation / epoch 双重防护是否一致，wire 契约是否对齐"}

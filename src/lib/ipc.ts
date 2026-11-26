@@ -87,6 +87,9 @@ export const ipc = {
     call<StreamStatus>('poll_device_stream', { sessionId }),
   stopDeviceStream: (sessionId: string) =>
     call<void>('stop_device_stream', { sessionId }),
+  /** 清掉这次实时抓取已收到的日志（抓取不中断，之后只显示新行）。 */
+  clearDeviceStream: (sessionId: string) =>
+    call<void>('clear_device_stream', { sessionId }),
   /** Force-release streams for a serial the webview no longer has a tab for. */
   releaseDeviceStream: (serial: string) =>
     call<void>('release_device_stream', { serial }),

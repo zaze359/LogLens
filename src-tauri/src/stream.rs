@@ -40,6 +40,14 @@ const PS_REFRESH: Duration = Duration::from_secs(3);
 #[derive(Default)]
 pub struct StreamBuffer {
     pending: Vec<LogEntry>,
+    /// 递增于每次清空。reader 线程缓存自己的值，flush 前比对：不一致就丢掉自己手里
+    /// 攒的旧行，否则清空后第一批 flush 会把清空前的行写回面板。
+    clear_generation: u64,
+    /// `pending` 里的行是在哪一代 reader 状态下攒出来的。`clear()` 与 `flush()` 都只拿
+    /// 这一把锁，无法阻止「reader 查完代数 → clear 抢先 → 旧批次才 flush 进来」这种交错；
+    /// 所以 flush 要把它解析时看到的代数一起写进来，由 `drain` 在交付前做最终裁决。
+    /// EOF 时同样适用：收尾 flush 没有机会再查代数，只能靠这里的标记兜底。
+    pending_generation: u64,
     total_lines: u32,
     unparsed_lines: u32,
     /// Set by the reader thread when stdout reaches EOF (either adb exited or was killed).
@@ -141,7 +149,14 @@ impl DeviceStream {
             }
         }
 
-        let pending = std::mem::take(&mut buffer.pending);
+        // 最终防线：清空调度后仍可能有旧批次 flush 进来（reader 在查代数与 flush 之间
+        // 被 clear 抢先）。这批行的代数已过期，绝不交给 poll 追加到刚清空的会话里。
+        let pending = if buffer.pending_generation == buffer.clear_generation {
+            std::mem::take(&mut buffer.pending)
+        } else {
+            buffer.pending.clear();
+            Vec::new()
+        };
         let status = StreamStatus {
             session_id: self.session_id.clone(),
             // A child that exited is reported as stopped even if `finished` flips a poll
@@ -155,6 +170,27 @@ impl DeviceStream {
             ..Default::default()
         };
         (pending, status)
+    }
+
+    /// Drop entries the reader parsed but no poll has taken yet, mirroring the session being
+    /// cleared. The child keeps running: the next poll must only see lines that arrived
+    /// *after* the clear. Cumulative counters (`total_lines` / `unparsed_lines`) are left
+    /// alone — they describe how much this capture has read, not what the table holds.
+    ///
+    /// Bumping `clear_generation` also tells the reader thread to discard the batch it is
+    /// still accumulating (not yet in `pending`) and the parser's trailing entry. Without
+    /// this, cleared lines would reappear one flush later — the exact "cleared, then back"
+    /// symptom.
+    pub fn clear(&mut self) {
+        let mut buffer = match self.shared.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        buffer.pending.clear();
+        buffer.clear_generation = buffer.clear_generation.wrapping_add(1);
+        // 此后 flush 进来的旧批次仍带着旧代数，drain 会整批丢弃；reader 下一行查到新代数
+        // 后攒的新批次才会带新代数交付。
+        buffer.pending_generation = buffer.clear_generation;
     }
 
     /// Give adb a short window to fail. `adb logcat` exits immediately for an
@@ -214,6 +250,12 @@ fn spawn_reader(
             parser.merge_process_snapshot(&snapshot);
         }
         let mut last_snapshot = Instant::now();
+        // 本线程看到的清空代数。`clear()` 递增共享值后，下一行到来时这里会察觉，
+        // 把攒到一半的旧批次和 parser 的尾行一起丢掉——它们属于清空前。
+        let mut seen_generation = match shared.lock() {
+            Ok(buffer) => buffer.clear_generation,
+            Err(poisoned) => poisoned.into_inner().clear_generation,
+        };
 
         let mut reader = BufReader::with_capacity(64 * 1024, stdout);
         let mut batch: Vec<LogEntry> = Vec::new();
@@ -234,12 +276,27 @@ fn spawn_reader(
                 Ok(0) => break, // EOF: adb exited or the device was unplugged
                 Ok(_) => {}
                 Err(e) => {
-                    flush(&shared, &mut batch, parser.total_lines(), parser.unparsed_lines());
+                    flush(&shared, &mut batch, seen_generation, parser.total_lines(), parser.unparsed_lines());
                     finish_with_error(&shared, format!("读取 adb 输出失败: {e}"));
                     return;
                 }
             }
             let line = decode_line(&raw);
+
+            // 每个新行到来时先对一次清空代数：清空调度后攒着的行必须丢掉，否则下一帧
+            // flush 会把它们写回 pending，用户看到的就是「清空后又冒出旧行」。
+            // 放在 push_line 之前，保证清空后的新行不会混进被丢弃的批次。
+            {
+                let current = match shared.lock() {
+                    Ok(buffer) => buffer.clear_generation,
+                    Err(poisoned) => poisoned.into_inner().clear_generation,
+                };
+                if current != seen_generation {
+                    batch.clear();
+                    parser.clear_entries();
+                    seen_generation = current;
+                }
+            }
 
             // Refresh before parsing, so the lines about to be read benefit from it. Only
             // runs while lines are arriving: a silent device needs no name resolution.
@@ -256,7 +313,7 @@ fn spawn_reader(
             // The time check only runs when a line arrives, which is exactly when there is
             // something new to publish. No lines means nothing to flush.
             if since_flush >= FLUSH_EVERY_LINES || last_flush.elapsed() >= FLUSH_EVERY {
-                flush(&shared, &mut batch, parser.total_lines(), parser.unparsed_lines());
+                flush(&shared, &mut batch, seen_generation, parser.total_lines(), parser.unparsed_lines());
                 since_flush = 0;
                 last_flush = Instant::now();
             }
@@ -264,7 +321,7 @@ fn spawn_reader(
 
         let (tail, total_lines, unparsed_lines) = parser.finish();
         batch.extend(tail);
-        flush(&shared, &mut batch, total_lines, unparsed_lines);
+        flush(&shared, &mut batch, seen_generation, total_lines, unparsed_lines);
         if let Ok(mut buffer) = shared.lock() {
             buffer.finished = true;
         }
@@ -310,12 +367,21 @@ fn decode_line(raw: &[u8]) -> std::borrow::Cow<'_, str> {
     }
 }
 
-fn flush(shared: &Arc<Mutex<StreamBuffer>>, batch: &mut Vec<LogEntry>, lines: u32, unparsed: u32) {
+/// `generation` 必须是这批行解析时 reader 看到的代数，而不是 flush 当刻共享 buffer 里的
+/// 代数——后者会在 clear 抢先时把过期批次「洗白」成新数据。
+fn flush(
+    shared: &Arc<Mutex<StreamBuffer>>,
+    batch: &mut Vec<LogEntry>,
+    generation: u64,
+    lines: u32,
+    unparsed: u32,
+) {
     let drained = std::mem::take(batch);
     let mut buffer = match shared.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
+    buffer.pending_generation = generation;
     buffer.pending.extend(drained);
     buffer.total_lines = lines;
     buffer.unparsed_lines = unparsed;
@@ -407,6 +473,162 @@ mod tests {
             buffer.pending.iter().any(|e| e.message.contains("tail line")),
             "坏字节之后的行必须仍然读得到"
         );
+    }
+
+    /// 清空时只丢 pending，不动累计计数与子进程：下一次 drain 必须为空，
+    /// 而 total_lines 仍是本次抓取至今读到的行数（UI 状态栏依赖它）。
+    /// 用共享 buffer 直接构造，避免为真机 adb 用例增加依赖。
+    #[test]
+    fn clear_drops_pending_but_keeps_counters() {
+        let shared = Arc::new(Mutex::new(StreamBuffer {
+            pending: vec![LogEntry {
+                message: "before clear".to_string(),
+                ..Default::default()
+            }],
+            total_lines: 42,
+            unparsed_lines: 3,
+            ..Default::default()
+        }));
+        let mut stream = DeviceStream {
+            child: std::process::Command::new("true").spawn().expect("spawn 占位进程"),
+            shared: shared.clone(),
+            session_id: "test-session".to_string(),
+            serial: "test-serial".to_string(),
+            last_poll: Instant::now(),
+        };
+
+        {
+            let before = shared.lock().unwrap().clear_generation;
+            stream.clear();
+            let after = shared.lock().unwrap().clear_generation;
+            assert_eq!(after, before + 1, "清空必须递增代数，reader 才丢弃手里的旧 batch");
+        }
+        let (pending, status) = stream.drain();
+        assert!(pending.is_empty(), "清空后 pending 必须为空");
+        assert_eq!(status.total_lines, 42, "累计行数不应被清空");
+        assert_eq!(status.unparsed_lines, 3, "未识别行数不应被清空");
+        {
+            let buffer = shared.lock().unwrap();
+            assert!(!buffer.finished, "清空不能结束抓取");
+        }
+        let _ = stream.child.wait();
+    }
+
+    /// 竞态回归：reader 查完代数后被 clear 抢先，旧批次在清空之后才 flush 进 pending。
+    /// 交付前必须按批次**自己**的代数整批丢弃，否则用户看到的就是「清了又冒出旧行」。
+    #[test]
+    fn pending_flushed_with_a_stale_generation_is_dropped_at_drain() {
+        let shared = Arc::new(Mutex::new(StreamBuffer::default()));
+        let mut stream = DeviceStream {
+            child: std::process::Command::new("true").spawn().expect("spawn 占位进程"),
+            shared: shared.clone(),
+            session_id: "test-session".to_string(),
+            serial: "test-serial".to_string(),
+            last_poll: Instant::now(),
+        };
+        let entry = |message: &str| LogEntry {
+            message: message.to_string(),
+            ..Default::default()
+        };
+
+        // 代数 0 的旧批次正常交付。
+        flush(&shared, &mut vec![entry("old one")], 0, 1, 0);
+        assert_eq!(stream.drain().0.len(), 1);
+
+        stream.clear(); // 代数变 1
+
+        // clear 与 flush 交错：旧批次带着旧代数延迟 flush 进来，drain 必须丢弃。
+        flush(&shared, &mut vec![entry("old two")], 0, 2, 0);
+        assert!(
+            stream.drain().0.is_empty(),
+            "清空后延迟 flush 的旧行绝不能回填"
+        );
+
+        // 清空后的新行用新代数 flush，必须正常交付。
+        flush(&shared, &mut vec![entry("after clear")], 1, 3, 0);
+        let (pending, _) = stream.drain();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].message, "after clear");
+        let _ = stream.child.wait();
+    }
+
+    /// 端到端：真实的 reader 线程在 clear 后丢掉手里攒的旧批次与 parser 尾行，
+    /// 而清空之后新来的行照常定稿、flush、可被 drain 拿到。
+    #[cfg(unix)]
+    #[test]
+    fn reader_drops_its_inflight_batch_across_a_clear_and_keeps_new_lines() {
+        use std::io::Write;
+
+        let mut shell = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("while IFS= read -r line; do printf '%s\\n' \"$line\"; done")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("应能启动 sh");
+        let mut writer = shell.stdin.take().expect("stdin 应可写");
+        let stdout = shell.stdout.take().expect("stdout 应可读");
+
+        let shared = Arc::new(Mutex::new(StreamBuffer::default()));
+        spawn_reader(
+            stdout,
+            shared.clone(),
+            std::path::PathBuf::from("adb"),
+            "test-serial".into(),
+            String::new(),
+        );
+        let mut stream = DeviceStream {
+            child: std::process::Command::new("true").spawn().expect("spawn 占位进程"),
+            shared: shared.clone(),
+            session_id: "test-session".to_string(),
+            serial: "test-serial".to_string(),
+            last_poll: Instant::now(),
+        };
+
+        let old_line = |i: usize| format!("11-12 00:00:00.{i:03}  42  42 I Tag: old {i}");
+        let new_line = |i: usize| format!("11-12 00:01:00.{i:03}  42  42 I Tag: new {i}");
+
+        for i in 0..20 {
+            writeln!(writer, "{}", old_line(i)).expect("写旧行应成功");
+        }
+        let mut received = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while received.is_empty() && Instant::now() < deadline {
+            let (batch, _) = stream.drain();
+            received.extend(batch);
+            if received.is_empty() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        assert!(!received.is_empty(), "旧批次应已 flush 到 pending");
+
+        received.clear();
+        stream.clear();
+        for i in 0..20 {
+            writeln!(writer, "{}", new_line(i)).expect("写新行应成功");
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let (batch, _) = stream.drain();
+            received.extend(batch);
+            if received.iter().any(|e| e.message.starts_with("new")) || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        assert!(
+            received.iter().any(|e| e.message.starts_with("new")),
+            "清空后的新行必须能被交付"
+        );
+        assert!(
+            !received.iter().any(|e| e.message.starts_with("old")),
+            "清空前的行不能被回填: {received:?}"
+        );
+        drop(writer);
+        let _ = shell.wait();
+        let _ = stream.child.wait();
     }
 
     fn attached_device() -> (std::path::PathBuf, String) {

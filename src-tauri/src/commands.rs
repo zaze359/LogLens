@@ -478,6 +478,19 @@ pub fn poll_device_stream(
     session_id: String,
     state: State<'_, AppState>,
 ) -> Result<StreamStatus, String> {
+    // Generation BEFORE draining: if `clear_device_stream` lands between here and the
+    // append below, the drained rows belong to the pre-clear session and must be dropped.
+    // Read under a short sessions lock (released at once) so the two locks stay unnested.
+    let generation = {
+        let sessions = state
+            .sessions
+            .lock()
+            .map_err(|e| format!("状态锁异常: {e}"))?;
+        sessions
+            .get(&session_id)
+            .map(|session| session.clear_generation())
+            .unwrap_or(0)
+    };
     // Two short-lived locks, never nested: the reader thread only ever touches its own
     // buffer, so holding both while parsing would buy nothing and risk a lock cycle.
     let (pending, mut status) = {
@@ -502,6 +515,12 @@ pub fn poll_device_stream(
         .get_mut(&session_id)
         .ok_or_else(|| "日志会话已失效，请重新抓取".to_string())?;
     let before = session.entries.len();
+    if session.cleared_since(generation) {
+        // 清空发生在这次 drain 之后：这批行是清空前的，丢弃，避免回填。
+        // entry_count 取清空后的当前值；facets 留到下一批新行到达时再更新。
+        status.entry_count = before as u32;
+        return Ok(status);
+    }
     status.entry_count = session.append_all(pending);
     // New tags / packages must show up in the filter dropdowns while the capture runs.
     // Recomputing only on growth keeps idle polls cheap.
@@ -514,6 +533,44 @@ pub fn poll_device_stream(
         status.packages = packages;
     }
     Ok(status)
+}
+
+/// 清空这台设备当前会话已抓到的日志，抓取进程不中断。
+///
+/// 两半都要清：session 里已 append 的条目，以及 reader 解析好但尚未被 poll 取走的 pending。
+/// 只清一半会让下一次 poll 把清空前的行回填，用户看到的就是「清了又冒出来」。
+#[tauri::command]
+pub fn clear_device_stream(session_id: String, state: State<'_, AppState>) -> Result<(), String> {
+    let removed = {
+        let mut sessions = state
+            .sessions
+            .lock()
+            .map_err(|e| format!("状态锁异常: {e}"))?;
+        match sessions.get_mut(&session_id) {
+            Some(session) => {
+                let count = session.entries.len();
+                session.clear();
+                count
+            }
+            None => 0,
+        }
+    };
+    // Separate short lock, never held together with the sessions lock above.
+    {
+        let mut streams = state
+            .streams
+            .lock()
+            .map_err(|e| format!("状态锁异常: {e}"))?;
+        if let Some(stream) = streams.get_mut(&session_id) {
+            stream.clear();
+        }
+    }
+    capture_flow(
+        "device.stream.clear",
+        "清空已抓日志",
+        &format!("id={session_id} rows={removed}"),
+    );
+    Ok(())
 }
 
 #[tauri::command]

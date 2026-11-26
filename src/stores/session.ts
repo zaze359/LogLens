@@ -1162,6 +1162,12 @@ let paging = false
  *  a tab they no longer belong to. */
 let requestSeq = 0
 
+/**
+ * 清空已抓日志时递增：清空前发出的 poll / query 结果不得落地，否则旧日志会回填。
+ * 与 `requestSeq`（筛选/分页）分开——清空不是筛选变化，但要作废的是同一批在途请求。
+ */
+let clearEpoch = 0
+
 /** 时间轴有自己的序号：它是一次独立请求，不能借用 `requestSeq` 去改写查询的结果状态。 */
 let timelineSeq = 0
 
@@ -1178,10 +1184,13 @@ async function appendNewMatches(): Promise<void> {
   paging = true
   const loaded = store.entries.length
   const seq = requestSeq
+  const epoch = clearEpoch
   try {
     const result = await ipc.queryLogs(info.sessionId, store.filter, loaded, PAGE_SIZE)
-    // A filter change (or another page load) landed while this query was in flight.
-    if (seq !== requestSeq || store.entries.length !== loaded) return
+    // A filter change, another page load, or a clear landed while this query was in flight.
+    // Without the epoch check an in-flight query started at offset 0 would restore the
+    // just-cleared rows (loaded === 0 defeats the length guard).
+    if (epoch !== clearEpoch || seq !== requestSeq || store.entries.length !== loaded) return
     if (result.matched > loaded) {
       store.entries = store.entries.concat(result.entries)
     }
@@ -1239,8 +1248,12 @@ async function syncStream(): Promise<void> {
   if (!info || !device || !tab || tab.polling) return
   tab.polling = true
   const sessionId = info.sessionId
+  const epoch = clearEpoch
   try {
     const status: StreamStatus = await ipc.pollDeviceStream(sessionId)
+    // 清空前发出的 poll：后端 generation 已丢弃它这批 pending，前端也不能让它的
+    // 计数 / facets 落地，否则条目数会从 0 又跳回旧值。
+    if (epoch !== clearEpoch) return
     // `info` and `device` belong to this tab, so writing them is safe even if the user
     // switched away mid-call. The flat mirror fields are not — those get a guard.
     applyStreamStatus(info, status)
@@ -1262,6 +1275,9 @@ async function syncStream(): Promise<void> {
       )
     }
   } catch (e) {
+    // 清空引起的在途 poll 报错不能当成抓取结束——否则会把正在跑的流停掉。
+    // 下一轮 poll 会用清空后的新 generation 正常工作。
+    if (epoch !== clearEpoch) return
     // The tab was closed, or the backend already cleaned the stream up. Both poll errors
     // mean the capture is over, so make sure no stale stream record blocks the device.
     tab.stream = null
@@ -1332,6 +1348,50 @@ export async function stopDeviceStream(): Promise<void> {
   }
 }
 
+/**
+ * 清空当前实时日志会话已抓到的内容：抓取不中断，之后只显示新进来的行。
+ * 先作废在途请求、再乐观清视图，最后让后端清 session entries 与 reader pending 两半。
+ */
+export async function clearDeviceStream(): Promise<void> {
+  const info = store.fileInfo
+  const tab = activeTab.value
+  // 已停止的抓取仍可清空（tab.stream 已置 null），但只认实时流会话——文件日志没有清空语义。
+  if (!info || info.source !== 'stream' || !tab) return
+  const sessionId = info.sessionId
+
+  clearEpoch += 1
+  const epoch = clearEpoch
+
+  // 视图与 tab 快照一起清，切走再切回来也不会看到旧数据。
+  store.entries = []
+  store.result = null
+  store.timeline = null
+  store.selected = null
+  store.scrollTop = 0
+  clearFind()
+  tab.entries = []
+  tab.result = null
+  tab.timeline = null
+  tab.selected = null
+  tab.scrollTop = 0
+  // 计数立即归零，不等下一轮 poll（否则状态条在 800ms 内还显示旧条数）。
+  info.entryCount = 0
+
+  try {
+    await ipc.clearDeviceStream(sessionId)
+    if (epoch !== clearEpoch) return
+    setNotice('已清空已抓日志，抓取继续')
+  } catch (e) {
+    if (epoch !== clearEpoch) return
+    store.error = errorMessage(e)
+    reportClientFlow('device.stream.clear.error', '清空已抓日志失败', JSON.stringify({
+      sessionId,
+      error: errorMessage(e)
+    }))
+  }
+}
+
+
 export async function refresh(): Promise<void> {
   if (!store.fileInfo) {
     store.result = null
@@ -1340,11 +1400,13 @@ export async function refresh(): Promise<void> {
     return
   }
   const seq = ++requestSeq
+  const epoch = clearEpoch
   store.loading = true
   try {
     const result = await ipc.queryLogs(store.fileInfo.sessionId, store.filter, 0, PAGE_SIZE)
-    // A slower older request must not overwrite the result of a newer filter.
-    if (seq !== requestSeq) return
+    // A slower older request must not overwrite the result of a newer filter, and a
+    // clear that landed mid-query must not restore the just-cleared rows.
+    if (epoch !== clearEpoch || seq !== requestSeq) return
     store.result = result
     store.entries = result.entries
     store.error = ''
@@ -1354,7 +1416,7 @@ export async function refresh(): Promise<void> {
     // 否则「3 / 27」会停在上一套条件上。不自动跳转，避免把用户在看的位置拽走。
     if (store.filter.searchMode === 'find' && store.filter.search) scheduleFind(false)
   } catch (e) {
-    if (seq !== requestSeq) return
+    if (epoch !== clearEpoch || seq !== requestSeq) return
     store.error = errorMessage(e)
   } finally {
     if (seq === requestSeq) store.loading = false
@@ -1372,9 +1434,10 @@ async function refreshTimeline(): Promise<void> {
     return
   }
   const seq = ++timelineSeq
+  const epoch = clearEpoch
   try {
     const timeline = await ipc.logTimeline(info.sessionId, store.filter, TIMELINE_BINS)
-    if (seq !== timelineSeq) return
+    if (epoch !== clearEpoch || seq !== timelineSeq) return
     store.timeline = timeline
   } catch {
     // 见函数注释：静默保留旧图。
@@ -1387,13 +1450,15 @@ export async function loadMore(): Promise<void> {
   const matched = store.result?.matched ?? 0
   if (loaded >= matched) return
   const seq = requestSeq
+  const epoch = clearEpoch
   store.loadingMore = true
   try {
     const result = await ipc.queryLogs(store.fileInfo.sessionId, store.filter, loaded, PAGE_SIZE)
-    // Discard pages that belong to an older filter or were already superseded.
-    if (seq !== requestSeq || store.entries.length !== loaded) return
+    // Discard pages that belong to an older filter, were superseded, or predate a clear.
+    if (epoch !== clearEpoch || seq !== requestSeq || store.entries.length !== loaded) return
     store.entries = store.entries.concat(result.entries)
   } catch (e) {
+    if (epoch !== clearEpoch) return
     store.error = errorMessage(e)
   } finally {
     store.loadingMore = false
