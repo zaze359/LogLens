@@ -47,3 +47,38 @@
 ### Status
 
 [OK] **Completed**
+
+
+## Session 3: 实时抓取日志支持清空已抓内容
+<!-- trellis-session: v=2 fp=6301fa6eae856102 -->
+
+**Date**: 2026-11-26
+**Task**: 实时抓取日志支持清空已抓内容
+**Branch**: `main`
+
+### Summary
+
+设备 logcat 实时抓取新增清空已抓日志：抓取不中断，前后端双层清空并用 generation/clearEpoch 防旧行回填；FindBar 增加二次确认按钮，靠近日志表格且不会被高频 Tag 挤出。功能提交保存在分支 logcat-clear，任务已归档。
+
+### Main Changes
+
+- 后端 LogSession/DeviceStream/pending/reader batch/parser 尾行清空 + clear_device_stream 命令 + generation 竞态防护
+- 前端 ipc/store clearDeviceStream + clearEpoch 覆盖所有异步落地路径，FindBar 清空按钮与 Tauri 原生二次确认
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `77732d29f5cb9d5e146fdb67551500ca2dbffd75` | feat(device): 实时抓取日志支持清空已抓内容 |
+
+### Testing
+
+- [OK] cargo test --lib 145 passed / 0 failed / 10 ignored（跳过依赖前序 staged --noproxy 修复的环境相关代理用例）；npm run build 通过
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- 在 main 上依次提交前序并行改动后，cherry-pick 77732d2 或合并分支 logcat-clear
