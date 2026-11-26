@@ -60,6 +60,19 @@ button { cursor: pointer; }
 .btn-primary:hover:not(:disabled) { background: #11729b; }
 .btn-ghost { background: transparent; border-color: transparent; color: var(--text-dim); }
 .btn-ghost:hover:not(:disabled) { background: var(--bg-2); color: var(--text); }
+/* 次要破坏性操作：保留边框与可发现性，但别和主操作一样亮。 */
+.btn-muted { background: transparent; border-color: var(--border-soft); color: var(--text-dim); }
+.btn-muted:hover:not(:disabled) { background: var(--bg-2); border-color: var(--border); color: var(--text); }
+/* 清空已抓日志：警示色描边，和上方「清空筛选」拉开视觉权重，避免误点。 */
+.btn-warning {
+  background: rgba(251, 191, 36, 0.12);
+  border-color: rgba(251, 191, 36, 0.5);
+  color: var(--warning);
+}
+.btn-warning:hover:not(:disabled) {
+  background: rgba(251, 191, 36, 0.2);
+  border-color: var(--warning);
+}
 .btn-sm { height: 25px; padding: 0 9px; font-size: 12px; }
 
 .input, .select {

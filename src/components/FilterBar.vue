@@ -280,7 +280,7 @@ function toggleOrder(): void {
       <!-- These act on the current filter/result set, so they belong to the log panel (this
            bar) rather than the always-on top bar; they hide with the panel. -->
       <div class="spacer" />
-      <button class="btn btn-sm" @click="resetFilter">清空筛选</button>
+      <button class="btn btn-sm btn-muted" @click="resetFilter">清空筛选</button>
       <button class="btn btn-sm" :disabled="!store.fileInfo" @click="exportFilteredFile">
         导出命中结果
       </button>

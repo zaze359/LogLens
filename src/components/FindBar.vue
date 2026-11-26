@@ -98,7 +98,7 @@ watch(find, (v) => updateFind(v))
     <div class="spacer" />
     <button
       v-if="canClear"
-      class="btn btn-sm btn-ghost"
+      class="btn btn-sm btn-warning"
       :disabled="clearing"
       title="清空已抓日志（抓取不中断，之后只显示新日志）"
       @click="clear"
