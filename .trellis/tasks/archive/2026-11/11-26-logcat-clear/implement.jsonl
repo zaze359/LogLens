@@ -1,0 +1,8 @@
+{"file": ".trellis/spec/backend/index.md", "reason": "后端模块与命令注册、测试命令约定入口"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "Result<_, String> 中文错误与 poisoned lock 处理约定"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "流/子进程生命周期、锁序与单测要求"}
+{"file": ".trellis/spec/backend/directory-structure.md", "reason": "确认新命令放在 commands.rs 并在 lib.rs 注册的约定"}
+{"file": ".trellis/spec/frontend/index.md", "reason": "前端 IPC 统一走 ipc.ts、store 单一数据源约定入口"}
+{"file": ".trellis/spec/frontend/state-management.md", "reason": "requestSeq / 竞态 token / tab 快照约定，决定 clearEpoch 的写法与落地守卫"}
+{"file": ".trellis/spec/frontend/type-safety.md", "reason": "types.ts 镜像 Rust wire type；确认本次只需 string 入参、无新 wire type"}
+{"file": ".trellis/spec/frontend/component-guidelines.md", "reason": "按钮样式与 CSS 变量约定，决定清空按钮的 class 写法"}
