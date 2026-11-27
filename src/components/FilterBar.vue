@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { onBeforeUnmount, ref, watch } from 'vue'
 import { LEVELS, LEVEL_LABELS } from '../types'
 import type { SearchHistoryEntry } from '../types'
 import {
@@ -9,42 +9,16 @@ import {
   deleteSearchHistory,
   exportFilteredFile,
   groupSummary,
-  nextHit,
-  prevHit,
   resetFilter,
-  setSearchMode,
   store,
   updateFilter,
   updateSearch
 } from '../stores/session'
 
+import SearchableSelect from './SearchableSelect.vue'
+
 const search = ref(store.filter.search)
 const exclude = ref(store.filter.exclude)
-const tagChoice = ref('')
-const pidChoice = ref('')
-const packageChoice = ref('')
-
-/** `筛选` 会改变结果集，`查找` 只高亮定位 —— 两种模式共用一个关键字。 */
-const isFind = computed(() => store.filter.searchMode === 'find')
-const canJump = computed(() => (store.searchHits?.indices.length ?? 0) > 0)
-
-const hitLabel = computed(() => {
-  if (!store.filter.search) return '输入关键字'
-  const hits = store.searchHits
-  if (!hits) return store.searchError ? '查找失败' : '查找中…'
-  if (hits.total === 0) return '无匹配'
-  // 光标为空（比如原来是第 5 条，换筛选后那条没了）：只报总数，不假装停在第一条。
-  if (store.searchCursor < 0) return `${hits.total} 处`
-  const more = hits.truncated ? '+' : ''
-  return `${store.searchCursor + 1} / ${hits.total}${more}`
-})
-
-function onEnter(e: KeyboardEvent): void {
-  if (!isFind.value) return
-  e.preventDefault()
-  if (e.shiftKey) prevHit()
-  else nextHit()
-}
 
 /* --------------------------------------------------- search history UI ---- */
 
@@ -86,7 +60,6 @@ function historyTime(ts: number): string {
 watch(() => store.filter.search, (v) => { if (v !== search.value) search.value = v })
 watch(() => store.filter.exclude, (v) => { if (v !== exclude.value) exclude.value = v })
 
-// 搜索框走 `updateSearch`：筛选模式下收窄列表，查找模式下只定位。
 watch(search, (v) => updateSearch(v))
 watch(exclude, (v) => updateFilter({ exclude: v }, true))
 
@@ -97,16 +70,12 @@ function toggleLevel(level: string): void {
   updateFilter({ levels: next })
 }
 
-function onTagChange(e: Event): void {
-  const tag = (e.target as HTMLSelectElement).value
-  tagChoice.value = ''
+function onTagSelect(tag: string): void {
   if (!tag || store.filter.tags.includes(tag)) return
   updateFilter({ tags: [...store.filter.tags, tag] })
 }
 
-function onPackageChange(e: Event): void {
-  const pkg = (e.target as HTMLSelectElement).value
-  packageChoice.value = ''
+function onPackageSelect(pkg: string): void {
   if (!pkg || store.filter.packages.includes(pkg)) return
   updateFilter({ packages: [...store.filter.packages, pkg] })
 }
@@ -115,15 +84,24 @@ function removePackage(pkg: string): void {
   updateFilter({ packages: store.filter.packages.filter((p) => p !== pkg) })
 }
 
-function onPidChange(e: Event): void {
-  const pid = (e.target as HTMLSelectElement).value
-  pidChoice.value = ''
+function onPidSelect(pid: string): void {
   if (!pid || store.filter.pids.includes(pid)) return
   updateFilter({ pids: [...store.filter.pids, pid] })
 }
 
 function removeTag(tag: string): void {
   updateFilter({ tags: store.filter.tags.filter((t) => t !== tag) })
+}
+
+/** 手动输入的 Tag 片段，对整行做包含匹配。空值/重复值忽略。 */
+function addTagContains(value: string): void {
+  const tag = value.trim()
+  if (!tag || store.filter.tagContains.includes(tag)) return
+  updateFilter({ tagContains: [...store.filter.tagContains, tag] })
+}
+
+function removeTagContains(tag: string): void {
+  updateFilter({ tagContains: store.filter.tagContains.filter((t) => t !== tag) })
 }
 
 function removePid(pid: string): void {
@@ -162,59 +140,61 @@ function toggleOrder(): void {
 
       <div class="divider-v" />
       <span class="filter-label">包名</span>
-      <select class="select" style="width: 186px" :value="packageChoice" @change="onPackageChange">
-        <option value="">+ 添加包名</option>
-        <option v-for="pkg in store.fileInfo?.packages ?? []" :key="pkg" :value="pkg">{{ pkg }}</option>
-      </select>
+      <SearchableSelect
+        width="186px"
+        placeholder="+ 添加包名"
+        :options="store.fileInfo?.packages ?? []"
+        fragment-hint="+ 精确匹配"
+        @select="onPackageSelect"
+        @fragment="onPackageSelect"
+      />
       <span v-for="pkg in store.filter.packages" :key="pkg" class="chip on" :title="pkg">
         {{ pkg }} <button class="btn btn-ghost btn-sm x" style="height:16px;padding:0 3px" @click="removePackage(pkg)">×</button>
       </span>
 
       <div class="divider-v" />
       <span class="filter-label">Tag</span>
-      <select class="select" style="width: 132px" :value="tagChoice" @change="onTagChange">
-        <option value="">+ 添加 Tag</option>
-        <option v-for="tag in store.fileInfo?.tags ?? []" :key="tag" :value="tag">{{ tag }}</option>
-      </select>
+      <SearchableSelect
+        width="186px"
+        placeholder="+ 添加 Tag / 片段"
+        :options="store.fileInfo?.tags ?? []"
+        fragment-hint="≈ 按片段匹配"
+        @select="onTagSelect"
+        @fragment="addTagContains"
+      />
       <span v-for="tag in store.filter.tags" :key="tag" class="chip on">
         {{ tag }} <button class="btn btn-ghost btn-sm x" style="height:16px;padding:0 3px" @click="removeTag(tag)">×</button>
       </span>
+      <span
+        v-for="tag in store.filter.tagContains"
+        :key="`contains-${tag}`"
+        class="chip on tag-contains-chip"
+        title="Tag 片段包含匹配（整行）"
+      >
+        ≈{{ tag }} <button class="btn btn-ghost btn-sm x" style="height:16px;padding:0 3px" @click="removeTagContains(tag)">×</button>
+      </span>
 
       <span class="filter-label" style="margin-left:4px">PID</span>
-      <select class="select" style="width: 108px" :value="pidChoice" @change="onPidChange">
-        <option value="">+ 添加 PID</option>
-        <option v-for="pid in store.fileInfo?.pids ?? []" :key="pid" :value="pid">{{ pid }}</option>
-      </select>
+      <SearchableSelect
+        width="108px"
+        placeholder="+ 添加 PID"
+        :options="store.fileInfo?.pids ?? []"
+        fragment-hint="+ 精确匹配"
+        @select="onPidSelect"
+        @fragment="onPidSelect"
+      />
       <span v-for="pid in store.filter.pids" :key="pid" class="chip on">
         {{ pid }} <button class="btn btn-ghost btn-sm x" style="height:16px;padding:0 3px" @click="removePid(pid)">×</button>
       </span>
     </div>
 
     <div class="filter-row">
-      <div class="seg" role="group" aria-label="搜索模式">
-        <button
-          class="seg-btn"
-          :class="{ on: !isFind }"
-          title="筛选：只显示匹配的行，命中数会变"
-          @click="setSearchMode('filter')"
-        >筛选</button>
-        <button
-          class="seg-btn"
-          :class="{ on: isFind }"
-          title="查找：只高亮并跳转，不改变列表"
-          @click="setSearchMode('find')"
-        >查找</button>
-      </div>
+      <span class="filter-label">筛选</span>
       <input
         v-model="search"
         class="input search-input mono"
-        :class="{ 'search-input-compact': isFind }"
-        :placeholder="
-          isFind
-            ? '在结果中查找（高亮 + 跳转，不改列表）'
-            : '关键字 / 正则，匹配整行（含堆栈）'
-        "
-        @keydown.enter="onEnter"
+        title="筛选关键字：匹配整行，只显示命中的行"
+        placeholder="关键字 / 正则，匹配整行（含堆栈）"
       />
 
       <div ref="historyRoot" class="search-history-root">
@@ -247,12 +227,6 @@ function toggleOrder(): void {
         </div>
       </div>
 
-      <template v-if="isFind">
-        <span class="hit-count" :class="{ empty: !canJump }">{{ hitLabel }}</span>
-        <button class="btn btn-sm" :disabled="!canJump" title="上一个（Shift+Enter）" @click="prevHit">↑</button>
-        <button class="btn btn-sm" :disabled="!canJump" title="下一个（Enter）" @click="nextHit">↓</button>
-        <span v-if="store.searchError" class="hit-error">{{ store.searchError }}</span>
-      </template>
       <label class="check"><input type="checkbox" :checked="store.filter.isRegex" @change="onRegex" />正则</label>
       <label class="check"><input type="checkbox" :checked="store.filter.caseSensitive" @change="onCaseSensitive" />区分大小写</label>
 
@@ -280,7 +254,7 @@ function toggleOrder(): void {
       <!-- These act on the current filter/result set, so they belong to the log panel (this
            bar) rather than the always-on top bar; they hide with the panel. -->
       <div class="spacer" />
-      <button class="btn btn-sm" @click="resetFilter">清空筛选</button>
+      <button class="btn btn-sm btn-muted" @click="resetFilter">清空筛选</button>
       <button class="btn btn-sm" :disabled="!store.fileInfo" @click="exportFilteredFile">
         导出命中结果
       </button>

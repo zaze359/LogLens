@@ -60,6 +60,19 @@ button { cursor: pointer; }
 .btn-primary:hover:not(:disabled) { background: #11729b; }
 .btn-ghost { background: transparent; border-color: transparent; color: var(--text-dim); }
 .btn-ghost:hover:not(:disabled) { background: var(--bg-2); color: var(--text); }
+/* 次要破坏性操作：保留边框与可发现性，但别和主操作一样亮。 */
+.btn-muted { background: transparent; border-color: var(--border-soft); color: var(--text-dim); }
+.btn-muted:hover:not(:disabled) { background: var(--bg-2); border-color: var(--border); color: var(--text); }
+/* 清空已抓日志：警示色描边，和上方「清空筛选」拉开视觉权重，避免误点。 */
+.btn-warning {
+  background: rgba(251, 191, 36, 0.12);
+  border-color: rgba(251, 191, 36, 0.5);
+  color: var(--warning);
+}
+.btn-warning:hover:not(:disabled) {
+  background: rgba(251, 191, 36, 0.2);
+  border-color: var(--warning);
+}
 .btn-sm { height: 25px; padding: 0 9px; font-size: 12px; }
 
 .input, .select {
@@ -220,27 +233,51 @@ button { cursor: pointer; }
 .filter-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .filter-row + .filter-row { margin-top: 8px; }
 .filter-label { color: var(--text-faint); font-size: 11px; white-space: nowrap; }
-.search-input { width: min(340px, 30vw); }
 .mini-input { width: 108px; }
-/* 手动输入的 Tag 片段：比精确 Tag 下拉窄，区分于包名/关键字输入框。 */
-.tag-contains-input { width: 132px; }
+/* 手动输入的 Tag 片段 chip：与精确 Tag 区分，虚线 + ≈ 前缀。 */
 .tag-contains-chip { border-style: dashed; }
 
-/* ---------- search mode: filter vs. find ---------- */
-/* 同一个关键字，两种含义：左边「筛选」会改变结果集，右边「查找」只在结果里定位。 */
-.seg {
-  display: inline-flex; flex: none; overflow: hidden;
-  border: 1px solid var(--border); border-radius: 6px;
+/* ---------- searchable select（筛选栏的包名/Tag/PID 下拉） ---------- */
+.combo-select { position: relative; flex: none; }
+.combo-trigger {
+  display: flex; align-items: center; justify-content: space-between;
+  width: 100%; text-align: left;
 }
-.seg-btn {
-  height: 26px; padding: 0 10px; border: 0;
-  background: var(--bg-2); color: var(--text-dim); font-size: 12px;
+.combo-caret { color: var(--text-faint); font-size: 10px; flex: none; }
+.combo-panel {
+  position: absolute; top: calc(100% + 4px); left: 0; z-index: 40;
+  width: max(100%, 220px); max-height: 320px; display: flex; flex-direction: column;
+  background: var(--bg-2); border: 1px solid var(--border); border-radius: 6px;
+  box-shadow: 0 12px 30px rgba(0, 0, 0, .5); overflow: hidden;
 }
-.seg-btn + .seg-btn { border-left: 1px solid var(--border); }
-.seg-btn:hover { background: var(--bg-3); color: var(--text); }
-.seg-btn.on { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
-/* 查找模式多出计数 + 两个跳转按钮，输入框相应收窄，保证这一行仍然放得下不换行。 */
-.search-input-compact { width: min(220px, 22vw); }
+.combo-search { flex: none; margin: 6px; height: 26px; }
+.combo-list { flex: 1; min-height: 0; overflow-y: auto; padding: 0 4px 4px; }
+.combo-option {
+  display: block; width: 100%; padding: 5px 7px; border: 0; border-radius: 4px;
+  background: transparent; color: var(--text); text-align: left; cursor: pointer;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 12px;
+}
+.combo-option:hover, .combo-option.on { background: var(--accent-soft); color: var(--accent); }
+/* 片段匹配项：与上面的精确候选分开，虚线分隔 + 次要色，提示这是「整行包含」的另一种语义。 */
+.combo-fragment {
+  margin-top: 2px; padding-top: 6px; border-top: 1px dashed var(--border);
+  border-radius: 0 0 4px 4px; color: var(--text-dim);
+}
+.combo-empty { padding: 12px 8px; text-align: center; font-size: 12px; color: var(--text-faint); }
+
+/* ---------- filter keyword ---------- */
+.search-input { width: min(300px, 26vw); }
+
+/* ---------- find bar（紧贴日志表） ---------- */
+/* 查找只高亮定位、不改结果集，所以控件跟着日志表走，而不是留在上面的筛选栏。 */
+.findbar {
+  flex: none; display: flex; align-items: center; gap: 8px;
+  padding: 5px 12px; background: var(--bg-2);
+  border-bottom: 1px solid var(--border);
+}
+.find-label { color: var(--text-dim); font-size: 11px; font-weight: 600; white-space: nowrap; }
+.find-input { width: min(300px, 26vw); }
+.find-hint { font-size: 11px; white-space: nowrap; }
 .hit-count {
   flex: none; min-width: 56px; font-size: 12px; color: var(--accent);
   font-variant-numeric: tabular-nums; white-space: nowrap;

@@ -228,9 +228,12 @@ impl TextMatcher {
 struct QuickFilter {
     levels: Vec<String>,
     tags: Vec<String>,
+    /// Lowercased tag fragments (unless case-sensitive) matched against the whole raw line.
+    tag_contains: Vec<String>,
     pids: Vec<String>,
     packages: Vec<String>,
-    /// `None` in `find` mode: the term is a search, not a filter, so it must not narrow.
+    /// Filter keyword. `find` is a separate field on `FilterSpec` and never lands here —
+    /// it is matched by `LogSession::find` against the already-filtered rows.
     search: Option<TextMatcher>,
     case_sensitive: bool,
     excludes: Vec<String>,
@@ -244,20 +247,30 @@ struct QuickFilter {
 
 impl QuickFilter {
     fn compile(f: &FilterSpec) -> Result<Self, String> {
-        let search = if f.search_mode == "find" {
-            None
-        } else {
-            TextMatcher::new(&f.search, f.is_regex, f.case_sensitive)?
-        };
+        let search = TextMatcher::new(&f.search, f.is_regex, f.case_sensitive)?;
         let excludes = f
             .exclude
             .split(',')
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
+        let tag_contains = f
+            .tag_contains
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                if f.case_sensitive {
+                    s.to_string()
+                } else {
+                    s.to_lowercase()
+                }
+            })
+            .collect();
         Ok(Self {
             levels: f.levels.iter().map(|s| s.to_uppercase()).collect(),
             tags: f.tags.clone(),
+            tag_contains,
             pids: f.pids.clone(),
             packages: f.packages.clone(),
             search,
@@ -273,6 +286,7 @@ impl QuickFilter {
     fn is_active(&self) -> bool {
         !self.levels.is_empty()
             || !self.tags.is_empty()
+            || !self.tag_contains.is_empty()
             || !self.pids.is_empty()
             || !self.packages.is_empty()
             || self.search.is_some()
@@ -287,6 +301,19 @@ impl QuickFilter {
         }
         if !self.tags.is_empty() && !self.tags.iter().any(|t| t == &e.tag) {
             return false;
+        }
+        // Tag fragments match the raw line, not the parsed tag: a compound tag like
+        // `hlutil:NetGuardBinder` is split at the colon by the parser, so its full text only
+        // survives in `raw`. Multiple fragments are OR'd, consistent with `tags` / `pids`.
+        if !self.tag_contains.is_empty() {
+            let raw_folded: Cow<'_, str> = if self.case_sensitive {
+                Cow::Borrowed(e.raw.as_str())
+            } else {
+                Cow::Owned(e.raw.to_lowercase())
+            };
+            if !self.tag_contains.iter().any(|t| raw_folded.contains(t.as_str())) {
+                return false;
+            }
         }
         if !self.pids.is_empty() && !self.pids.iter().any(|p| p == &e.pid.to_string()) {
             return false;
@@ -453,6 +480,41 @@ mod tests {
     }
 
     #[test]
+    fn quick_tag_contains_matches_compound_tag_in_raw_line() {
+        // `hlutil:NetGuardBinder` is split at the colon by the logcat parser (tag becomes
+        // `hlutil`), so it can never appear in the facet dropdown. A typed fragment must
+        // still find it by matching the whole raw line.
+        let mut hit = entry("I", "hlutil", "bind service");
+        hit.raw = "11-04 13:59:06.770  26670  26670 I hlutil:NetGuardBinder: bind service"
+            .to_string();
+        let miss = entry("I", "hlutil", "unrelated message");
+        let entries = vec![hit, miss];
+        let f = FilterSpec {
+            tag_contains: vec!["NetGuardBinder".to_string()],
+            ..Default::default()
+        };
+        let compiled = CompiledFilter::compile(&f).unwrap();
+        assert_eq!(compute_matches(&entries, &compiled), vec![0]);
+    }
+
+    #[test]
+    fn quick_tag_contains_is_case_insensitive_and_or_ed() {
+        let mut a = entry("I", "hlutil", "one");
+        a.raw = "I hlutil:NetGuardBinder: one".to_string();
+        let mut b = entry("I", "Other", "two");
+        b.raw = "I ZygoteInit: two".to_string();
+        let c = entry("I", "Third", "three");
+        let entries = vec![a, b, c];
+        // lower-case fragment still matches mixed-case raw; two fragments are OR'd.
+        let f = FilterSpec {
+            tag_contains: vec!["netguardbinder".to_string(), "zygote".to_string()],
+            ..Default::default()
+        };
+        let compiled = CompiledFilter::compile(&f).unwrap();
+        assert_eq!(compute_matches(&entries, &compiled), vec![0, 1]);
+    }
+
+    #[test]
     fn dated_time_bounds_compare_the_whole_day() {
         let mut early = entry("I", "T", "first");
         early.time_key = "09:00:00.000".to_string();
@@ -567,24 +629,24 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_search_mode_still_filters() {
-        // `search_mode` defaults to "" for anything that predates the field; only the literal
-        // "find" opts out of filtering, so old payloads keep the old behaviour.
+    fn filter_keyword_always_narrows() {
         let entries = vec![entry("I", "T", "alpha"), entry("I", "T", "beta")];
         let mut filter = FilterSpec::default();
         filter.search = "alpha".to_string();
-        let compiled = CompiledFilter::compile(&filter).expect("默认模式应能编译");
+        let compiled = CompiledFilter::compile(&filter).expect("筛选应能编译");
         assert_eq!(compute_matches(&entries, &compiled), vec![0u32]);
     }
 
     #[test]
-    fn find_mode_leaves_the_matched_set_untouched() {
+    fn find_keyword_does_not_affect_the_matched_set() {
+        // `find` is matched by `LogSession::find` against the filtered rows; the filter
+        // compiler must ignore it entirely or "narrow first, then find" would break.
         let entries = vec![entry("I", "T", "alpha"), entry("I", "T", "beta")];
         let mut filter = FilterSpec::default();
-        filter.search = "alpha".to_string();
-        filter.search_mode = "find".to_string();
-        let compiled = CompiledFilter::compile(&filter).expect("find 模式应能编译");
-        assert_eq!(compute_matches(&entries, &compiled), vec![0u32, 1u32]);
+        filter.search = "beta".to_string();
+        filter.find = "alpha".to_string();
+        let compiled = CompiledFilter::compile(&filter).expect("筛选应能编译");
+        assert_eq!(compute_matches(&entries, &compiled), vec![1u32]);
     }
 
     #[test]

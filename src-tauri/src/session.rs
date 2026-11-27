@@ -21,8 +21,11 @@ const MAX_CACHED_QUERIES: usize = 12;
 pub struct LogSession {
     pub entries: Vec<LogEntry>,
     cache: HashMap<String, Vec<u32>>,
-    /// 整份日志的时间轴（绝对毫秒）。只在首次需要时扫描一遍，追加实时日志后失效。
+    /// 整份日志的时间轴（绝对毫秒）。每次 append 都会失效，清空时也失效。
     time_axis: Option<TimeAxis>,
+    /// 会话被清空的次数。实时抓取的 poll 在 drain 前后各读一次：若期间发生清空，
+    /// 这批 drain 出来的行属于清空前，必须丢弃，否则会回填到已清空的会话里。
+    clear_generation: u64,
 }
 
 impl LogSession {
@@ -33,7 +36,28 @@ impl LogSession {
             entries,
             cache: HashMap::new(),
             time_axis: None,
+            clear_generation: 0,
         }
+    }
+
+    /// 清空已收日志：条目、匹配缓存、时间轴全部作废，generation 递增。
+    ///
+    /// index 无需单独重置 —— `append_all` 以 `entries.len()` 为 base，清空后自然从 0 重编号。
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.cache.clear();
+        self.time_axis = None;
+        self.clear_generation = self.clear_generation.wrapping_add(1);
+    }
+
+    pub fn clear_generation(&self) -> u64 {
+        self.clear_generation
+    }
+
+    /// 一次 poll 在 drain 前记下 generation，append 前用它问这个问题：期间是否被清空过？
+    /// 是则 drain 出来的那批行属于清空前，必须丢弃（否则会回填到已清空的会话）。
+    pub fn cleared_since(&self, generation_at_drain: u64) -> bool {
+        self.clear_generation != generation_at_drain
     }
 
     /// Append entries produced by a live capture. Indices are assigned here because only
@@ -59,11 +83,12 @@ impl LogSession {
         // `order` only affects paging, not the matched set, so keep it out of the key.
         let mut key_filter = filter.clone();
         key_filter.order.clear();
-        // In `find` mode the term never participates in matching, so leaving it in the key
-        // would add a fresh cached match list for every keystroke.
-        if key_filter.search_mode == "find" {
-            key_filter.search.clear();
-        }
+        // `find` never participates in matching, so leaving it in the key would add a fresh
+        // cached match list for every keystroke in the find box. `search` stays in the key:
+        // it is a real filter, and "filter + find" must use the narrowed match list.
+        key_filter.find.clear();
+        key_filter.find_is_regex = false;
+        key_filter.find_case_sensitive = false;
         let key = serde_json::to_string(&key_filter).unwrap_or_default();
         if let Some(cached) = self.cache.get(&key) {
             return cached.clone();
@@ -76,15 +101,20 @@ impl LogSession {
         indices
     }
 
-    /// Where `filter.search` appears inside the entries the filter already matched.
+    /// Where `filter.find` appears inside the entries `filter.search` already matched.
     ///
-    /// `find` must not change the result set, so this reports positions and never feeds the
-    /// table. The cache key is built from a copy with the term cleared, so every keystroke
-    /// does not add a new cached match list. It scans `message` (what the table renders, stack
-    /// lines included) rather than `raw`: a hit inside the timestamp or tag prefix could not
-    /// be highlighted in the row, and "27 hits, none visible" is worse than not matching.
+    /// The two keywords are independent: `search` narrows the set (so "narrow first, then
+    /// search within the results" works), while `find` only reports positions and never
+    /// feeds the table. The cache key clears `find`, so every keystroke does not add a new
+    /// cached match list. It scans `message` (what the table renders, stack lines included)
+    /// rather than `raw`: a hit inside the timestamp or tag prefix could not be highlighted
+    /// in the row, and "27 hits, none visible" is worse than not matching.
     pub fn find(&mut self, filter: &FilterSpec, limit: usize) -> Result<SearchHits, String> {
-        let matcher = TextMatcher::new(&filter.search, filter.is_regex, filter.case_sensitive)?
+        let matcher = TextMatcher::new(
+            &filter.find,
+            filter.find_is_regex,
+            filter.find_case_sensitive,
+        )?
             .ok_or_else(|| "请先输入查找关键字".to_string())?;
         let compiled = CompiledFilter::compile(filter)?;
         let mut indices = self.matched_indices(filter, &compiled);
@@ -526,8 +556,7 @@ mod tests {
 
     fn find_filter(term: &str) -> FilterSpec {
         FilterSpec {
-            search: term.to_string(),
-            search_mode: "find".to_string(),
+            find: term.to_string(),
             ..Default::default()
         }
     }
@@ -542,10 +571,27 @@ mod tests {
         assert_eq!(hits.indices, vec![0, 2]);
         assert!(!hits.truncated);
 
-        // The whole point of the split: the same filter still lists every entry.
+        // 查找词不属于筛选条件：同一个 filter 查询时仍然列出全部条目。
         let result = s.query(&filter, 0, 50).expect("查询应成功");
-        assert_eq!(result.matched, 4, "find 模式不能改变结果集");
+        assert_eq!(result.matched, 4, "find 不能改变结果集");
         assert_eq!(result.total, 4);
+    }
+
+    #[test]
+    fn find_searches_only_within_the_filtered_set() {
+        // 先按 search 收窄，再在结果里 find —— 两个关键字必须能叠加。
+        let mut s = session();
+        let filter = FilterSpec {
+            search: "beta".to_string(),
+            find: "alpha".to_string(),
+            ..Default::default()
+        };
+        let result = s.query(&filter, 0, 50).expect("查询应成功");
+        assert_eq!(result.matched, 2, "search 应收窄到两条 beta");
+
+        let hits = s.find(&filter, 100).expect("查找应成功");
+        assert_eq!(hits.total, 1, "只在 beta 那两条里找 alpha");
+        assert_eq!(hits.indices, vec![2]);
     }
 
     #[test]
@@ -559,15 +605,29 @@ mod tests {
     }
 
     #[test]
-    fn filter_mode_still_narrows() {
+    fn filter_keyword_still_narrows() {
         let mut s = session();
         let filter = FilterSpec {
             search: "alpha".to_string(),
-            search_mode: "filter".to_string(),
             ..Default::default()
         };
         let result = s.query(&filter, 0, 50).expect("查询应成功");
         assert_eq!(result.matched, 2);
+    }
+
+    #[test]
+    fn find_regex_is_independent_from_filter_regex() {
+        let mut s = session();
+        // Filter is a literal substring; find is a regex with its own flag.
+        let filter = FilterSpec {
+            search: "alpha".to_string(),
+            find: "one|gamma".to_string(),
+            find_is_regex: true,
+            ..Default::default()
+        };
+        assert_eq!(s.query(&filter, 0, 50).expect("查询应成功").matched, 2);
+        let hits = s.find(&filter, 100).expect("查找应成功");
+        assert_eq!(hits.indices, vec![0], "one|gamma 是正则；gamma 那条已被 search 筛掉");
     }
 
     #[test]
@@ -714,5 +774,51 @@ mod tests {
         assert!(timeline.has_date);
         assert!(!timeline.has_year, "占位年份不能被当成真实年份");
         assert_eq!(timeline.start, "11-12 10:00:00.000");
+    }
+
+    /// 清空已抓日志：条目、缓存、时间轴全部作废，generation 递增；
+    /// 之后 append 的条目必须从 0 连续编号（虚拟列表 key 与分页 offset 都依赖它）。
+    #[test]
+    fn clear_drops_entries_invalidates_cache_and_restarts_index() {
+        let mut s = session();
+        assert_eq!(s.clear_generation(), 0);
+
+        // 先填一次匹配缓存和时间轴，确保清空把它们一并作废。
+        let filter = FilterSpec::default();
+        let _ = s.query(&filter, 0, 50).expect("首次查询应成功");
+        let _ = s.timeline(&filter, 2).expect("首次时间轴应成功");
+
+        s.clear();
+        assert!(s.entries.is_empty());
+        assert_eq!(s.clear_generation(), 1);
+        let result = s.query(&filter, 0, 50).expect("清空后查询应成功");
+        assert_eq!(result.matched, 0, "清空后不应还有匹配");
+        assert_eq!(result.total, 0);
+
+        let count = s.append_all(vec![entry("after clear one"), entry("after clear two")]);
+        assert_eq!(count, 2);
+        assert_eq!(s.entries[0].index, 0, "清空后重新编号应从 0 开始");
+        assert_eq!(s.entries[1].index, 1);
+        let result = s.query(&filter, 0, 50).expect("追加后查询应成功");
+        assert_eq!(result.matched, 2, "旧缓存必须已失效，否则这里还是 0");
+    }
+
+    /// poll 在 drain 前记 generation、append 前比对，期间发生清空就要丢弃那批旧行，
+    /// 否则「清空后又冒出旧日志」。这是该竞态守卫的核心判定，必须可单测。
+    #[test]
+    fn cleared_since_detects_a_clear_between_drain_and_append() {
+        let mut s = session();
+        let generation_at_drain = s.clear_generation();
+        assert!(!s.cleared_since(generation_at_drain), "没有清空时不能误判");
+
+        s.clear();
+        assert!(
+            s.cleared_since(generation_at_drain),
+            "drain 后发生清空，旧 pending 必须被识别为过期"
+        );
+
+        // 清空后记下的新 generation 又应当被认作「未变化」，下一批新行可以正常 append。
+        let generation_after = s.clear_generation();
+        assert!(!s.cleared_since(generation_after));
     }
 }

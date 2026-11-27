@@ -100,18 +100,27 @@ pub struct Rule {
 pub struct FilterSpec {
     pub levels: Vec<String>,
     pub tags: Vec<String>,
+    /// Free-text tag fragments typed by the user. Unlike `tags` (exact values picked from
+    /// the facet dropdown), these match against the raw line with a substring test. This
+    /// is what makes compound tags such as `hlutil:NetGuardBinder` searchable even though
+    /// the logcat parser treats the colon as the tag/message separator and stores only
+    /// `hlutil` in `LogEntry.tag`.
+    pub tag_contains: Vec<String>,
     pub pids: Vec<String>,
     /// Application packages (or the package part of a sub-process). Any of them matches.
     pub packages: Vec<String>,
+    /// Filter keyword: narrows the result set like every other quick filter. Matches the
+    /// whole raw line, stack traces included. Export follows this, not `find`.
     pub search: String,
-    /// What `search` means: `filter` (default) narrows the result set like every other
-    /// quick filter; `find` is a *search* — it leaves the result set untouched and the hits
-    /// come from `search_hits`, which the UI turns into "3 / 27" plus jump-to-next.
-    ///
-    /// The distinction matters because the two are used differently: filtering is "only show
-    /// me what matches", finding is "where does this string appear in what I am already
-    /// looking at". Export follows the filter, so `find` never changes what gets written out.
-    pub search_mode: String,
+    /// Find keyword: a *separate* input from `search`. It never narrows the result set —
+    /// `search_hits` reports where it appears inside the rows `search` already matched, and
+    /// the UI turns that into "3 / 27" plus jump-to-next. Both can be filled at once, which
+    /// is what "narrow first, then search within the results" needs.
+    pub find: String,
+    /// Find has its own flags: the find bar lives next to the log table, not the filter
+    /// bar, so its regex/case switches must be independent of the filter's.
+    pub find_is_regex: bool,
+    pub find_case_sensitive: bool,
     pub is_regex: bool,
     pub case_sensitive: bool,
     /// Comma separated keywords; any hit removes the entry.

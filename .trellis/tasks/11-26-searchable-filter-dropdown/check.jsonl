@@ -1,0 +1,2 @@
+{"file": ".trellis/spec/frontend/quality-guidelines.md", "reason": "build/type-check and review checklist"}
+{"file": ".trellis/spec/frontend/state-management.md", "reason": "filter state ownership via store functions"}

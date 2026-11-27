@@ -121,10 +121,13 @@ export function emptyFilter(): FilterSpec {
   return {
     levels: [],
     tags: [],
+    tagContains: [],
     pids: [],
     packages: [],
     search: '',
-    searchMode: 'filter',
+    find: '',
+    findIsRegex: false,
+    findCaseSensitive: false,
     isRegex: false,
     caseSensitive: false,
     exclude: '',
@@ -191,7 +194,7 @@ export interface AppState {
   deviceStream: DeviceStreamInfo | null
   /** Non-null while a log file is being read and parsed. */
   importTask: ImportTask | null
-  // ---- "find" (`searchMode: 'find'`) — a search, not a filter ----
+  // ---- "find" — a search on top of the filtered set, not a filter ----
   /** Where the term appears inside the filtered set; `null` until a find has run. */
   searchHits: SearchHits | null
   /** Position inside `searchHits.indices`, `-1` when nothing is selected yet. */
@@ -702,7 +705,7 @@ export function activateTab(id: string): void {
   reportClientFlow('ui.tab', '切换日志标签', JSON.stringify({ id, title: target.title }))
 
   syncTimers()
-  if (store.filter.searchMode === 'find' && store.filter.search) scheduleFind()
+  if (store.filter.find) scheduleFind()
   if (target.stream) {
     // A background tab was not rendering its deltas, so pull them now — otherwise the
     // user comes back to a list that stops mid-burst.
@@ -1162,6 +1165,12 @@ let paging = false
  *  a tab they no longer belong to. */
 let requestSeq = 0
 
+/**
+ * 清空已抓日志时递增：清空前发出的 poll / query 结果不得落地，否则旧日志会回填。
+ * 与 `requestSeq`（筛选/分页）分开——清空不是筛选变化，但要作废的是同一批在途请求。
+ */
+let clearEpoch = 0
+
 /** 时间轴有自己的序号：它是一次独立请求，不能借用 `requestSeq` 去改写查询的结果状态。 */
 let timelineSeq = 0
 
@@ -1178,10 +1187,13 @@ async function appendNewMatches(): Promise<void> {
   paging = true
   const loaded = store.entries.length
   const seq = requestSeq
+  const epoch = clearEpoch
   try {
     const result = await ipc.queryLogs(info.sessionId, store.filter, loaded, PAGE_SIZE)
-    // A filter change (or another page load) landed while this query was in flight.
-    if (seq !== requestSeq || store.entries.length !== loaded) return
+    // A filter change, another page load, or a clear landed while this query was in flight.
+    // Without the epoch check an in-flight query started at offset 0 would restore the
+    // just-cleared rows (loaded === 0 defeats the length guard).
+    if (epoch !== clearEpoch || seq !== requestSeq || store.entries.length !== loaded) return
     if (result.matched > loaded) {
       store.entries = store.entries.concat(result.entries)
     }
@@ -1189,7 +1201,7 @@ async function appendNewMatches(): Promise<void> {
     // 实时日志会不断往轴上追加，密度图要跟着走。
     void refreshTimeline()
     // New lines can add hits; keep the counter honest without moving the cursor.
-    if (store.filter.searchMode === 'find' && store.filter.search) scheduleFind(false)
+    if (store.filter.find) scheduleFind(false)
   } finally {
     paging = false
   }
@@ -1239,8 +1251,12 @@ async function syncStream(): Promise<void> {
   if (!info || !device || !tab || tab.polling) return
   tab.polling = true
   const sessionId = info.sessionId
+  const epoch = clearEpoch
   try {
     const status: StreamStatus = await ipc.pollDeviceStream(sessionId)
+    // 清空前发出的 poll：后端 generation 已丢弃它这批 pending，前端也不能让它的
+    // 计数 / facets 落地，否则条目数会从 0 又跳回旧值。
+    if (epoch !== clearEpoch) return
     // `info` and `device` belong to this tab, so writing them is safe even if the user
     // switched away mid-call. The flat mirror fields are not — those get a guard.
     applyStreamStatus(info, status)
@@ -1262,6 +1278,9 @@ async function syncStream(): Promise<void> {
       )
     }
   } catch (e) {
+    // 清空引起的在途 poll 报错不能当成抓取结束——否则会把正在跑的流停掉。
+    // 下一轮 poll 会用清空后的新 generation 正常工作。
+    if (epoch !== clearEpoch) return
     // The tab was closed, or the backend already cleaned the stream up. Both poll errors
     // mean the capture is over, so make sure no stale stream record blocks the device.
     tab.stream = null
@@ -1332,6 +1351,49 @@ export async function stopDeviceStream(): Promise<void> {
   }
 }
 
+/**
+ * 清空当前实时日志会话已抓到的内容：抓取不中断，之后只显示新进来的行。
+ * 先作废在途请求、再乐观清视图，最后让后端清 session entries 与 reader pending 两半。
+ */
+export async function clearDeviceStream(): Promise<void> {
+  const info = store.fileInfo
+  const tab = activeTab.value
+  // 已停止的抓取仍可清空（tab.stream 已置 null），但只认实时流会话——文件日志没有清空语义。
+  if (!info || info.source !== 'stream' || !tab) return
+  const sessionId = info.sessionId
+
+  clearEpoch += 1
+  const epoch = clearEpoch
+
+  // 视图与 tab 快照一起清，切走再切回来也不会看到旧数据。
+  store.entries = []
+  store.result = null
+  store.timeline = null
+  store.selected = null
+  store.scrollTop = 0
+  clearFind()
+  tab.entries = []
+  tab.result = null
+  tab.timeline = null
+  tab.selected = null
+  tab.scrollTop = 0
+  // 计数立即归零，不等下一轮 poll（否则状态条在 800ms 内还显示旧条数）。
+  info.entryCount = 0
+
+  try {
+    await ipc.clearDeviceStream(sessionId)
+    if (epoch !== clearEpoch) return
+    setNotice('已清空已抓日志，抓取继续')
+  } catch (e) {
+    if (epoch !== clearEpoch) return
+    store.error = errorMessage(e)
+    reportClientFlow('device.stream.clear.error', '清空已抓日志失败', JSON.stringify({
+      sessionId,
+      error: errorMessage(e)
+    }))
+  }
+}
+
 export async function refresh(): Promise<void> {
   if (!store.fileInfo) {
     store.result = null
@@ -1340,11 +1402,13 @@ export async function refresh(): Promise<void> {
     return
   }
   const seq = ++requestSeq
+  const epoch = clearEpoch
   store.loading = true
   try {
     const result = await ipc.queryLogs(store.fileInfo.sessionId, store.filter, 0, PAGE_SIZE)
-    // A slower older request must not overwrite the result of a newer filter.
-    if (seq !== requestSeq) return
+    // A slower older request must not overwrite the result of a newer filter, and a
+    // clear that landed mid-query must not restore the just-cleared rows.
+    if (epoch !== clearEpoch || seq !== requestSeq) return
     store.result = result
     store.entries = result.entries
     store.error = ''
@@ -1352,9 +1416,9 @@ export async function refresh(): Promise<void> {
     void refreshTimeline()
     // 「查找」不改变结果集，但命中位置依赖结果集 —— 换筛选/换规则后必须重算，
     // 否则「3 / 27」会停在上一套条件上。不自动跳转，避免把用户在看的位置拽走。
-    if (store.filter.searchMode === 'find' && store.filter.search) scheduleFind(false)
+    if (store.filter.find) scheduleFind(false)
   } catch (e) {
-    if (seq !== requestSeq) return
+    if (epoch !== clearEpoch || seq !== requestSeq) return
     store.error = errorMessage(e)
   } finally {
     if (seq === requestSeq) store.loading = false
@@ -1372,9 +1436,10 @@ async function refreshTimeline(): Promise<void> {
     return
   }
   const seq = ++timelineSeq
+  const epoch = clearEpoch
   try {
     const timeline = await ipc.logTimeline(info.sessionId, store.filter, TIMELINE_BINS)
-    if (seq !== timelineSeq) return
+    if (epoch !== clearEpoch || seq !== timelineSeq) return
     store.timeline = timeline
   } catch {
     // 见函数注释：静默保留旧图。
@@ -1387,13 +1452,15 @@ export async function loadMore(): Promise<void> {
   const matched = store.result?.matched ?? 0
   if (loaded >= matched) return
   const seq = requestSeq
+  const epoch = clearEpoch
   store.loadingMore = true
   try {
     const result = await ipc.queryLogs(store.fileInfo.sessionId, store.filter, loaded, PAGE_SIZE)
-    // Discard pages that belong to an older filter or were already superseded.
-    if (seq !== requestSeq || store.entries.length !== loaded) return
+    // Discard pages that belong to an older filter, were superseded, or predate a clear.
+    if (epoch !== clearEpoch || seq !== requestSeq || store.entries.length !== loaded) return
     store.entries = store.entries.concat(result.entries)
   } catch (e) {
+    if (epoch !== clearEpoch) return
     store.error = errorMessage(e)
   } finally {
     store.loadingMore = false
@@ -1418,13 +1485,13 @@ export function updateFilter(partial: Partial<FilterSpec>, debounce = false): vo
 /* --------------------------------------------------- search vs. filter ---- */
 
 /**
- * 「筛选」和「查找」共用一个关键字，由 `searchMode` 决定它的含义：
+ * 两个独立关键字，可同时填写、叠加生效：
  *
- * - `filter`：参与 `compute_matches`，只显示匹配的行，命中数跟着变。
- * - `find`：不进过滤条件，只通过 `search_hits` 拿到命中位置，用于高亮和跳转。
+ * - `search`（筛选）：参与 `compute_matches`，只显示匹配的行，命中数跟着变。
+ * - `find`（查找）：不进过滤条件，只通过 `search_hits` 拿到命中位置，用于高亮和跳转。
+ *   查找始终在 `search` 筛完的结果里进行 —— 「先收窄再找」是主要用法。
  *
- * 分开的理由很实际：想「只看匹配的」时是筛，想「在这些里找」时是查。混成一种行为时，
- * 找一个词会把上下文一起藏掉，而「清空筛选」还会顺手把关键字也清掉。
+ * 拆成两个字段而不是一个开关，是因为「筛选着 A、同时在结果里找 B」是真实需求。
  */
 const SEARCH_DEBOUNCE_MS = 250
 /** 命中位置最多取这么多条；再多也没人逐个跳，`total` 仍然准确。 */
@@ -1433,20 +1500,23 @@ const SEARCH_HIT_LIMIT = 5000
 let findTimer: ReturnType<typeof setTimeout> | null = null
 let findSeq = 0
 
-export function isFindMode(): boolean {
-  return store.filter.searchMode === 'find'
+/** 筛选关键字入口：收窄结果集。 */
+export function updateSearch(term: string): void {
+  updateFilter({ search: term }, true)
+  scheduleRemember(term, 'filter')
 }
 
-/** 搜索框的唯一入口：按当前模式决定收窄列表还是只定位。 */
-export function updateSearch(term: string): void {
-  if (!isFindMode()) {
-    updateFilter({ search: term }, true)
-  } else {
-    // 只改关键字，不 refresh：查找不改变结果集。
-    store.filter.search = term
-    scheduleFind()
-  }
-  scheduleRemember(term)
+/** 查找关键字入口：只定位，不改结果集；与筛选关键字并存。 */
+export function updateFind(term: string): void {
+  store.filter.find = term
+  scheduleFind()
+  scheduleRemember(term, 'find')
+}
+
+/** 查找条的正则/大小写开关：不碰筛选结果集，只重算查找命中。 */
+export function updateFindFlags(partial: Partial<Pick<FilterSpec, 'findIsRegex' | 'findCaseSensitive'>>): void {
+  Object.assign(store.filter, partial)
+  scheduleFind()
 }
 
 /* --------------------------------------------------- search history ---- */
@@ -1459,26 +1529,22 @@ export function updateSearch(term: string): void {
 const REMEMBER_DELAY_MS = 600
 let rememberTimer: ReturnType<typeof setTimeout> | null = null
 
-function scheduleRemember(term: string): void {
+function scheduleRemember(term: string, mode: 'filter' | 'find'): void {
   if (rememberTimer) clearTimeout(rememberTimer)
   rememberTimer = setTimeout(() => {
     rememberTimer = null
-    void rememberSearchNow(term)
+    void rememberSearchNow(term, mode)
   }, REMEMBER_DELAY_MS)
 }
 
-async function rememberSearchNow(term: string): Promise<void> {
+async function rememberSearchNow(term: string, mode: 'filter' | 'find'): Promise<void> {
   const keyword = term.trim()
   if (!keyword || !store.tauriReady) return
-  // The user may have switched mode/flags while the timer was pending — record with the
-  // current settings, matching what they actually see.
+  // history 条目的 mode 决定这组标志属于哪个框。
+  const isRegex = mode === 'find' ? store.filter.findIsRegex : store.filter.isRegex
+  const caseSensitive = mode === 'find' ? store.filter.findCaseSensitive : store.filter.caseSensitive
   try {
-    store.searchHistory = await ipc.rememberSearch(
-      keyword,
-      store.filter.searchMode,
-      store.filter.isRegex,
-      store.filter.caseSensitive
-    )
+    store.searchHistory = await ipc.rememberSearch(keyword, mode, isRegex, caseSensitive)
   } catch {
     // History is a convenience; a failed write must not surface as an error to the user.
   }
@@ -1501,40 +1567,19 @@ export async function clearSearchHistory(): Promise<void> {
 }
 
 /**
- * Apply a remembered search. Restores the keyword *and* how it was interpreted, then runs
- * it through the normal entry point so filtering/finding stays consistent with the store.
+ * Apply a remembered search. Restores the keyword into its own box (`filter` → 筛选,
+ * `find` → 查找) plus the shared flags, then goes through the normal entry points.
  */
 export function applySearchHistory(entry: SearchHistoryEntry): void {
-  // One atomic filter update: keyword + flags + mode together. `updateFilter` runs a single
-  // refresh; that refresh already re-computes find hits when in find mode. No race, no
-  // half-applied state from calling setSearchMode separately.
-  updateFilter(
-    {
-      search: entry.keyword,
-      isRegex: entry.isRegex,
-      caseSensitive: entry.caseSensitive,
-      searchMode: entry.mode
-    },
-    false
-  )
-  if (entry.mode !== 'filter' && entry.mode !== 'find') {
-    // Defensive: an old/corrupt entry with a bad mode should not break the table.
-    updateFilter({ searchMode: 'filter' }, false)
-  }
+  const mode: 'filter' | 'find' = entry.mode === 'find' ? 'find' : 'filter'
+  // 按 mode 把标志写回对应的一组：查找条自己的开关与筛选那组互不影响。
+  // 统一走 updateFilter，refresh() 在 find 非空时自己会 scheduleFind(false)。
+  const flags = mode === 'find'
+    ? { findIsRegex: entry.isRegex, findCaseSensitive: entry.caseSensitive }
+    : { isRegex: entry.isRegex, caseSensitive: entry.caseSensitive }
+  updateFilter({ [mode]: entry.keyword, ...flags } as Partial<FilterSpec>, false)
   // Reuse is itself an explicit search — bump it to the front of history.
-  scheduleRemember(entry.keyword)
-}
-
-export function setSearchMode(mode: 'filter' | 'find'): void {
-  if (store.filter.searchMode === mode) return
-  store.filter.searchMode = mode
-  clearFind()
-  if (mode === 'find') {
-    // 从「筛选」切过来：先让列表恢复成全量（去掉关键字造成的收窄），再算命中位置。
-    void refresh().then(() => scheduleFind())
-  } else {
-    void refresh()
-  }
+  scheduleRemember(entry.keyword, mode)
 }
 
 export function clearFind(): void {
@@ -1549,7 +1594,6 @@ export function clearFind(): void {
 }
 
 export function scheduleFind(autoJump = true): void {
-  if (!isFindMode()) return
   if (findTimer) clearTimeout(findTimer)
   findTimer = setTimeout(() => {
     findTimer = null
@@ -1565,8 +1609,8 @@ export function scheduleFind(autoJump = true): void {
  */
 async function runFind(autoJump: boolean): Promise<void> {
   const info = store.fileInfo
-  const term = store.filter.search
-  if (!isFindMode() || !info || !term) {
+  const term = store.filter.find
+  if (!info || !term) {
     clearFind()
     return
   }
@@ -1645,18 +1689,18 @@ export const currentHitIndex = computed(() => {
 })
 
 export function resetFilter(): void {
-  const keepFind = store.filter.searchMode === 'find'
-  const term = store.filter.search
+  const findTerm = store.filter.find
+  const findIsRegex = store.filter.findIsRegex
+  const findCaseSensitive = store.filter.findCaseSensitive
   store.filter = emptyFilter()
-  // 「查找」不属于筛选，清空筛选不应把正在找的词一起清掉。
-  if (keepFind) {
-    store.filter.searchMode = 'find'
-    store.filter.search = term
-  }
+  // 「查找」不属于筛选：清空筛选连筛选关键字 + 筛选标志一起清掉，但保留查找词与标志。
+  store.filter.find = findTerm
+  store.filter.findIsRegex = findIsRegex
+  store.filter.findCaseSensitive = findCaseSensitive
   store.activeRuleId = ''
   clearFind()
   void refresh()
-  if (keepFind && term) scheduleFind()
+  if (findTerm) scheduleFind()
 }
 
 export function applyRule(rule: Rule): void {

@@ -64,15 +64,18 @@ export interface RulesView {
 export interface FilterSpec {
   levels: string[]
   tags: string[]
+  /** 手动输入的 Tag 片段：对原始整行做包含匹配（大小写不敏感），可命中被解析切断的复合 Tag。 */
+  tagContains: string[]
   pids: string[]
   /** 应用包名（子进程归并到所属包）。多选取并集。 */
   packages: string[]
+  /** 筛选关键字：收窄结果集，匹配整行原文。与 `find` 相互独立、可同时填。 */
   search: string
-  /**
-   * `filter`（默认）= 只显示匹配的行；`find` = 只高亮定位，不改变结果集。
-   * 两种模式共用同一个关键字，切换模式决定它是「筛选」还是「查找」。
-   */
-  searchMode: string
+  /** 查找关键字：只高亮定位，不改变结果集。在 `search` 筛选后的结果里找。 */
+  find: string
+  /** 查找条自己的正则 / 大小写开关，与筛选用的那组相互独立。 */
+  findIsRegex: boolean
+  findCaseSensitive: boolean
   isRegex: boolean
   caseSensitive: boolean
   exclude: string
@@ -165,7 +168,7 @@ export interface OpenProgress {
   phase: string
 }
 
-/** 查找（`find` 模式）的命中位置：只报告「在哪儿」，不参与过滤。 */
+/** 查找关键字的命中位置：只报告「在哪儿」，不参与过滤。 */
 export interface SearchHits {
   /** 命中总数（不受 limit 影响）。 */
   total: number

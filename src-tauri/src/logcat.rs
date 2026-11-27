@@ -854,6 +854,14 @@ impl IncrementalParser {
         self.result.unparsed_lines
     }
 
+    /// Drop entries parsed so far but keep the pid → package map and line counters.
+    /// Used when a live capture is cleared: the reader thread keeps its parser across the
+    /// clear (rebuilding the process map would cost a `ps` round trip), but the trailing
+    /// entry and any ready rows belong to the pre-clear log and must not be published.
+    pub fn clear_entries(&mut self) {
+        self.result.entries.clear();
+    }
+
     /// Entries that can no longer change: all but the trailing one.
     pub fn take_ready(&mut self) -> Vec<LogEntry> {
         if self.result.entries.len() <= 1 {
@@ -1117,6 +1125,29 @@ mod tests {
             UNIX_EPOCH + std::time::Duration::from_secs(1_704_153_600),
         );
         assert_eq!(entries[0].datetime_key, "2023-12-31 23:00:00.000");
+    }
+
+    /// 清空实时流时 reader 复用 parser（保留 pid → 包名映射），但必须先丢掉它手里
+    /// 尚未定稿的尾行，否则清空后那一行会作为「新日志」回填。
+    #[test]
+    fn clear_entries_drops_tail_but_keeps_the_process_map() {
+        let mut parser = IncrementalParser::new().unwrap();
+        let snapshot = "1234 com.foo\n5678 com.bar\n";
+        assert!(parser.merge_process_snapshot(snapshot) > 0);
+        parser.push_line("11-12 10:25:00.001  1234  1234 E/Tag: before clear");
+        assert!(parser.take_ready().is_empty(), "尾行还没定稿");
+
+        parser.clear_entries();
+        assert!(
+            parser.take_ready().is_empty(),
+            "清空后不能残留清空前的尾行"
+        );
+        // 映射必须留着：重建它需要一次 ps 往返，而且清空不该丢掉已解析的包名。
+        parser.push_line("11-12 10:25:00.500  1234  1234 I/Tag: after clear one");
+        parser.push_line("11-12 10:25:00.600  1234  1234 I/Tag: after clear two");
+        let ready = parser.take_ready();
+        assert_eq!(ready.len(), 1, "清空后新行仍要能正常解析并定稿");
+        assert_eq!(ready[0].package, "com.foo", "清空不能丢掉 pid → 包名映射");
     }
 
     #[test]

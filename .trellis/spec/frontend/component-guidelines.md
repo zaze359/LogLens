@@ -142,3 +142,11 @@ The app is a dense desktop tool; there is no formal a11y test. Keep the existing
 5. **Hardcode a color or a pixel width.** Use variables and the existing constants.
 6. **Copy-paste a formatter** such as `formatSize` / `statusText`. If a second consumer
    appears, move it to `lib/`.
+7. **Leaving a stale keyboard highlight index after filtering a list.** In a searchable
+   dropdown, `activeIndex` can point past the end once `query` narrows the options —
+   then Enter selects nothing. Reset it on every input event (`@input="activeIndex = 0"`),
+   not only on open. See `SearchableSelect.vue`.
+8. **Using a native `<select>` when the option set is large and needs search.** The filter
+   bar's package / Tag / PID pickers use `SearchableSelect.vue` for this reason; native
+   selects cannot host an input and force scroll-only selection. Reuse that component
+   rather than adding another searchable-dropdown implementation.

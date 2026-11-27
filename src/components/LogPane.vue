@@ -3,6 +3,7 @@ import RuleSidebar from './RuleSidebar.vue'
 import FilterBar from './FilterBar.vue'
 import LogTimeline from './LogTimeline.vue'
 import StatsPanel from './StatsPanel.vue'
+import FindBar from './FindBar.vue'
 import LogTable from './LogTable.vue'
 import LogDetail from './LogDetail.vue'
 import { store } from '../stores/session'
@@ -23,6 +24,7 @@ import { store } from '../stores/session'
       <FilterBar />
       <LogTimeline />
       <StatsPanel />
+      <FindBar />
       <LogTable />
       <div class="statusbar">
         <span>已加载 <b class="stat-num">{{ store.entries.length }}</b> / 命中

@@ -179,10 +179,10 @@ interface Segment {
 
 function segments(entry: LogEntry): Segment[] {
   const line = entry.message.split('\n')[0] ?? ''
-  const term = store.filter.search
-  if (!term.trim() || store.filter.isRegex) return [{ text: line, hit: false }]
-  const hay = store.filter.caseSensitive ? line : line.toLowerCase()
-  const needle = store.filter.caseSensitive ? term : term.toLowerCase()
+  const term = store.filter.find
+  if (!term.trim() || store.filter.findIsRegex) return [{ text: line, hit: false }]
+  const hay = store.filter.findCaseSensitive ? line : line.toLowerCase()
+  const needle = store.filter.findCaseSensitive ? term : term.toLowerCase()
   const out: Segment[] = []
   let pos = 0
   for (;;) {

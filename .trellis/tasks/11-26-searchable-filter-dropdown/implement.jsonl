@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/frontend/index.md", "reason": "frontend stack and constraints"}
+{"file": ".trellis/spec/frontend/component-guidelines.md", "reason": "SFC/props/emits/style conventions for the new component"}
+{"file": ".trellis/spec/frontend/type-safety.md", "reason": "strict typed props/emits, no any"}
+{"file": ".trellis/spec/frontend/hook-guidelines.md", "reason": "document listener cleanup on unmount"}

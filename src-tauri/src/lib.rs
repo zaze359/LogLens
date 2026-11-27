@@ -32,6 +32,7 @@ pub fn run() {
             commands::poll_device_stream,
             commands::stop_device_stream,
             commands::release_device_stream,
+            commands::clear_device_stream,
             commands::query_logs,
             commands::log_timeline,
             commands::search_hits,
