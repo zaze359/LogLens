@@ -5,6 +5,7 @@
 //! large result set does not re-evaluate the rules.
 
 use crate::logcat::{civil_from_days, days_from_civil};
+use crate::mitm::MitmProcess;
 use crate::model::{FilterSpec, LogEntry, NameCount, QueryResult, SearchHits, TimeTimeline};
 use crate::netcapture::{AnyCapture, ProxyGuard};
 use crate::network::NetworkRequest;
@@ -405,6 +406,9 @@ pub struct AppState {
     pub streams: Mutex<HashMap<String, DeviceStream>>,
     /// Live CDP captures and their collected requests.
     pub network_captures: Mutex<HashMap<String, AnyCapture>>,
+    /// 外部 mitmdump 进程，key 为 capture id。与 `network_captures` 分开：
+    /// 子进程 / 设备代理 / 临时目录都由 `MitmProcess` 自己托管。
+    pub mitm_processes: Mutex<HashMap<String, MitmProcess>>,
     pub network_sessions: Mutex<HashMap<String, NetworkSession>>,
     /// One proxy guard per device. Dropping the guard clears the device proxy.
     pub proxy_guards: Mutex<HashMap<String, ProxyGuard>>,
@@ -429,6 +433,7 @@ impl Default for AppState {
             sessions: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
             network_captures: Mutex::new(HashMap::new()),
+            mitm_processes: Mutex::new(HashMap::new()),
             network_sessions: Mutex::new(HashMap::new()),
             proxy_guards: Mutex::new(HashMap::new()),
             starting_proxies: Mutex::new(HashSet::new()),
@@ -486,6 +491,22 @@ impl AppState {
                 crate::error_log::record_flow("proxy.restore", "退出时清空设备代理失败", &e);
             }
         }
+        // 外部 mitmdump：drop 顺序为撤代理 → kill + wait → 删临时 JSONL。
+        // 放在 captures 之后、guards 之前，不改变现有四步清理的相对顺序。
+        // 限定作用域：start_mitm_capture 的残留接管是 proxy_guards → mitm_processes，
+        // 这里若持着 mitm_processes 再去锁 proxy_guards 就是 AB-BA，关窗时可能死锁。
+        let stopped_mitm = {
+            let mut mitm_processes = self
+                .mitm_processes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let stopped = mitm_processes.len() as u32;
+            for (_, process) in mitm_processes.drain() {
+                drop(process); // 撤设备代理 → kill + wait → 删临时 JSONL
+            }
+            stopped
+        };
+
         let mut guards = self.proxy_guards.lock().unwrap_or_else(|p| p.into_inner());
         guards.clear(); // ProxyGuard::drop clears the device proxy
         // The proxy listener outlives every capture while the app runs, so it has to be
@@ -500,7 +521,7 @@ impl AppState {
             "app.shutdown",
             "已停止所有实时采集",
             &format!(
-                "streams={stopped_streams} captures={stopped_captures} proxyClosed={proxy_closed}"
+                "streams={stopped_streams} captures={stopped_captures} mitm={stopped_mitm} proxyClosed={proxy_closed}"
             ),
         );
     }

@@ -5,6 +5,7 @@ mod commands;
 mod config_store;
 mod error_log;
 mod logcat;
+mod mitm;
 mod model;
 mod netcapture;
 mod netprobe;
@@ -59,6 +60,10 @@ pub fn run() {
             commands::stop_network_capture,
             commands::close_network_capture,
             commands::import_network_capture,
+            commands::mitm_status,
+            commands::export_mitm_ca,
+            commands::start_mitm_capture,
+            commands::stop_mitm_capture,
             commands::configure_device_proxy,
             commands::restore_device_proxy,
             commands::start_proxy_server,

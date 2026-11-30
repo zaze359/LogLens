@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/backend/index.md", "reason": "backend 模块与命令约定入口"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "Result<String> 错误处理约定"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "进程/线程生命周期与测试要求"}
+{"file": ".trellis/spec/frontend/index.md", "reason": "前端 IPC 与状态层约定入口"}
+{"file": ".trellis/spec/frontend/type-safety.md", "reason": "types.ts 镜像 Rust wire type 约定"}

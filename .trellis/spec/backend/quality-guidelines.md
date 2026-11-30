@@ -38,6 +38,7 @@ cd .. && npm run build                             # frontend type check + bundl
 | `unwrap()` / `expect()` on user input, file IO or locks in a command | Must return `Err(String)` instead; panics kill the desktop process. `.expect("valid ...")` on static regexes / compile-time invariants is accepted |
 | Spawning a child process without an owner that kills it | A leaked `adb logcat` or proxy keeps running after the window closes |
 | Holding a `MutexGuard` across `await`, IO, or another lock | Deadlocks the poll loop and the UI |
+| Taking two `AppState` locks in opposite order across paths | AB-BA deadlock at shutdown (e.g. `stop_all_streams` vs `start_*` taking `mitm_processes` and `proxy_guards`); release the first guard with a scope before acquiring the second |
 | Unbounded collections driven by user/device input | Logs can be 200MB; cap caches, hit lists and probe outputs |
 | Re-parsing the whole file on every keystroke | The match cache and debounce exist for this reason |
 | Adding `tokio`/`async-std`/`tracing` for one feature | Tauri already provides a runtime; the app uses std threads + `eprintln!` |
@@ -53,6 +54,15 @@ cd .. && npm run build                             # frontend type check + bundl
 
 - A struct that owns a child process or a device-side change must implement teardown:
   `DeviceStream::stop` (idempotent) and `ProxyGuard::drop` (restores the proxy).
+- Teardown order is part of the contract: read/flush a child's output **before** dropping its
+  owner, and a proxy guard must be dropped **before** its process is killed. `MitmProcess::drop`
+  follows this (restore proxy → kill+wait → delete temp dir); keep it idempotent.
+- Two capture channels that both mutate the device-wide proxy must be mutually exclusive by
+  **running state**, not only by a start-time reservation. `begin_proxy_start` blocks concurrent
+  starts; it does not see a capture whose guard lives inside `AnyCapture`/`MitmProcess`. Check
+  both before starting. CDP capture does not set a proxy and may run in parallel.
+- A device-facing proxy endpoint must be the host's LAN IP (`proxy::lan_address()`), never
+  `127.0.0.1` — a physical Android device cannot reach the host loopback.
 - `AppState::stop_all_streams` is called from `WindowEvent::CloseRequested`,
   `WindowEvent::Destroyed`, `RunEvent::Exit` **and** `Drop`. Do not add a new shutdown path
   that skips it.

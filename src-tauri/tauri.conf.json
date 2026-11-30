@@ -27,7 +27,8 @@
   },
   "bundle": {
     "active": true,
-    "icon": []
+    "icon": [],
+    "resources": ["resources/mitmproxy"]
   },
   "plugins": {
     "updater": {

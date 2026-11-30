@@ -57,7 +57,7 @@ pub struct NetworkRequest {
     pub response_truncated: bool,
     /// Transport-level failure (DNS, TLS, connection reset). Empty on success.
     pub error: String,
-    /// `har` | `jsonl` | `cdp`
+    /// `har` | `jsonl` | `cdp` | `mitm`
     pub source: String,
     /// Which client produced this row: an adb serial for device captures, `ip` for the
     /// standalone proxy, empty for imported files.

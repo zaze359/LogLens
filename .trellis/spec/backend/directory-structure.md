@@ -28,7 +28,8 @@ src-tauri/
     ├── netcapture.rs        # Capture abstraction, proxy journal, stale-proxy self-heal
     ├── network.rs           # NetworkRequest, HAR/JSONL parsing, secret redaction
     ├── cdp.rs               # WebView DevTools Protocol capture
-    └── proxy.rs             # The one HTTP/CONNECT proxy: shared listener + routing
+    ├── proxy.rs             # The one HTTP/CONNECT proxy: shared listener + routing
+    └── mitm.rs              # External mitmdump process + CA export; JSONL import via network.rs
 ```
 
 ---
@@ -49,12 +50,13 @@ src-tauri/
 | `config_store.rs` | File persistence and normalisation | Rule semantics |
 | `error_log.rs` | This app's own failure records, panic hook, file bound/folding | Analysed log data, general-purpose logging |
 | `netprobe.rs` / `netcapture.rs` / `cdp.rs` / `proxy.rs` / `network.rs` | Device network capture pipeline and redaction | Log sessions |
+| `mitm.rs` | External mitmdump lifecycle, environment/CA detection, embedded add-on | Parsing JSONL (delegates to `network.rs`), device proxy mutation (delegates to `ProxyGuard`) |
 
 ### Dependency direction
 
 ```
 lib.rs -> commands.rs -> { session, stream, logcat, adb, rules, config_store, builtin,
-                           netcapture, netprobe, network, cdp, proxy, error_log }
+                           netcapture, netprobe, network, cdp, proxy, mitm, error_log }
 error_log.rs <- lib.rs (.setup installs its panic hook) and commands.rs (5 log commands)
 model.rs <- everyone (types only)
 ```

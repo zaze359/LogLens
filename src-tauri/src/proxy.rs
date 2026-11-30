@@ -230,7 +230,7 @@ fn is_lan_ip(ip: Ipv4Addr) -> bool {
 /// it: it installs `1/8 … 128/1` and then "reaching 8.8.8.8" answers with the tunnel's own
 /// address. What a phone can actually dial back is an address in a LAN subnet on a real
 /// NIC, so those are enumerated and ranked explicitly.
-fn lan_address() -> Option<Ipv4Addr> {
+pub(crate) fn lan_address() -> Option<Ipv4Addr> {
     let mut candidates: Vec<(u8, Ipv4Addr)> = local_ipv4_addresses()
         .into_iter()
         .filter(|ip| is_lan_ip(*ip) && !is_tunnel_ip(*ip) && !ip.is_loopback())
@@ -1996,6 +1996,10 @@ mod tests {
         let endpoint = runtime.ensure_listener_at(Ipv4Addr::LOCALHOST, 0).unwrap();
         let output = std::process::Command::new("curl")
             .arg("-sS")
+            // 清掉环境里的 NO_PROXY：CI / 开发机常把 127.0.0.1 放进去，curl 会绕过
+            // 这里显式指定的 -x，请求直连上游，代理一行都收不到（与本测试目的相反）。
+            .arg("--noproxy")
+            .arg("")
             .arg("--max-time")
             .arg("10")
             .arg("-x")

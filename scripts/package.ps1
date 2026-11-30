@@ -117,6 +117,7 @@ $CfgPath = Join-Path $Root 'src-tauri\tauri.conf.json'
 $Cfg = Get-Content $CfgPath -Raw | ConvertFrom-Json
 $Product = $Cfg.productName
 $Version = $Cfg.version
+$MitmVersionFile = Join-Path $Root 'src-tauri\resources\mitmproxy\VERSION'
 $PkgVersion = (Get-Content (Join-Path $Root 'package.json') -Raw | ConvertFrom-Json).version
 if ($PkgVersion -ne $Version) {
     Write-Warn2 "版本号不一致：tauri.conf.json=$Version，package.json=$PkgVersion"
@@ -152,6 +153,10 @@ if (-not $SkipBuild) {
     # generate_context!() 编译期会读 icons/icon.png，缺了会直接编译失败
     & node (Join-Path $Root 'scripts\gen-icon.cjs') | Out-Host
     if ($LASTEXITCODE -ne 0) { Write-Die '生成开发态窗口图标失败' }
+    # 内置 mitmproxy：打包前确保资源就绪，下载失败立即中止
+    Write-Info '准备内置 mitmproxy 资源'
+    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root 'scripts\prepare-mitmproxy.ps1')
+    if ($LASTEXITCODE -ne 0) { Write-Die '内置 mitmproxy 资源准备失败，已中止打包' }
 }
 
 # ---------- 1. 打包图标 ----------
@@ -317,6 +322,8 @@ $IconNote = ''
 if (-not $NoIcons -and (Test-Path (Join-Path $Root 'src-tauri\icons\icon.icns'))) { $IconNote = ' + bundle.icon' }
 $BuildDesc = if ($SkipBuild) { '跳过编译（-SkipBuild），仅收集已有产物' } else { "npm run tauri build -- --bundles $BundleList$IconNote" }
 $RustDesc = if ($CargoVersion) { $CargoVersion } else { '未知' }
+# 必须在 prepare-mitmproxy 之后取值：新克隆没有 VERSION 文件，早取会误记成「未内置」。
+$MitmVersionDesc = if (Test-Path $MitmVersionFile) { (Get-Content $MitmVersionFile -Raw).Trim() } else { '未内置' }
 $lines = @(
     "# $Product 打包信息",
     '',
@@ -329,6 +336,7 @@ $lines = @(
     "| 打包方式 | $BuildDesc |",
     '| 签名 | 未签名（SmartScreen 可能提示「未知发布者」） |',
     "| 工具链 | Node $NodeVersion / Rust $RustDesc |",
+    "| 内置 mitmproxy | $MitmVersionDesc |",
     '',
     '## 文件',
     '',

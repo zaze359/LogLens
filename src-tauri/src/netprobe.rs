@@ -379,7 +379,7 @@ pub fn assess(evidence: &DeviceEvidence) -> (Vec<CaptureRoute>, String, String) 
         available: debug_pkg.is_some(),
         reason: if let Some(p) = debug_pkg {
             format!(
-                "{} 是 DEBUGGABLE（targetSdk {}），但 Android 7+ 的 App 默认仍不信任用户 CA；只有 APK 的 networkSecurityConfig 里声明了 <debug-overrides> 放行 user 证书时才能看到明文。",
+                "{} 是 DEBUGGABLE（targetSdk {}），但 Android 7+ 的 App 默认仍不信任用户 CA；体检看不到 APK 是否声明了 <debug-overrides>，因此这条只是「可能可行、尚未验证」——装用户 CA 实测，能看到带请求头/响应体的明文才算放行，只有 CONNECT/SNI 加握手失败则说明未放行。有 CertificatePinner 时即使放行也无效。",
                 p.package, p.target_sdk
             )
         } else {

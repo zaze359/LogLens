@@ -16,6 +16,8 @@ import type {
   SearchHistoryEntry,
   SearchHits,
   StreamStatus,
+  MitmStartOptions,
+  MitmStatus,
   CdpCaptureOptions,
   NetworkPollResult,
   NetworkRequest,
@@ -163,6 +165,14 @@ export const ipc = {
     call<ProxyState>('configure_device_proxy', { serial, proxy }),
   restoreDeviceProxy: (serial: string) =>
     call<ProxyState>('restore_device_proxy', { serial }),
+
+  // --- external mitmproxy ---
+  mitmStatus: () => call<MitmStatus>('mitm_status'),
+  exportMitmCa: (dest: string) => call<void>('export_mitm_ca', { dest }),
+  startMitmCapture: (options: MitmStartOptions) =>
+    call<NetworkSessionInfo>('start_mitm_capture', { options: plain(options) }),
+  stopMitmCapture: (id: string) =>
+    call<NetworkPollResult>('stop_mitm_capture', { id }),
 
   // --- standalone proxy (no device involved) ---
   startProxyServer: (port: number) =>

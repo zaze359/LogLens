@@ -5,6 +5,7 @@ use crate::adb;
 use crate::builtin;
 use crate::config_store::{self, RulesView};
 use crate::logcat::{self, LogcatParser, ParseOutcome};
+use crate::mitm;
 use crate::model::{
     CdpCaptureOptions, DeviceCaptureOptions, FileInfo, FilterSpec, LogEntry, NetworkPollResult,
     NetworkSessionInfo, OpenProgress, ProxyCaptureOptions, ProxyState, QueryResult, Rule,
@@ -1141,6 +1142,20 @@ pub fn start_proxy_capture(
         return Err("该设备正在启动原生接口采集，请稍候再试".to_string());
     };
 
+    // 对称互斥：外部 MITM 的进程 / 代理不在 network_captures 里，begin_proxy_start
+    // 也只挡并发启动。这里不拦住的话，两个入口会抢同一个设备全局代理。CDP 可并行。
+    {
+        let processes = state
+            .mitm_processes
+            .lock()
+            .map_err(|e| format!("状态锁异常: {e}"))?;
+        if processes.values().any(|process| process.serial == serial) {
+            return Err(
+                "该设备正在进行外部 MITM 采集。请先停止外部 MITM 采集，再开始原生接口采集。".to_string(),
+            );
+        }
+    }
+
     let replaced: Vec<String> = {
         let guards = state
             .proxy_guards
@@ -1393,6 +1408,303 @@ pub fn import_network_capture(
         .map_err(|e| format!("状态锁异常: {e}"))?
         .insert(id, session);
     Ok(info)
+}
+
+/* ------------------------------------------- external mitmproxy (D1 / D2) --- */
+
+/// 内置 mitmdump / CA / 残留进程状态。缺失时不报错，而是给出明确的资源准备指引，
+/// 由面板据此呈现（错误语义属于 `start_mitm_capture`）。
+#[tauri::command]
+pub fn mitm_status(app: AppHandle, state: State<'_, AppState>) -> Result<mitm::MitmStatus, String> {
+    let detection = mitm::detect(&app);
+    let (running, endpoint) = {
+        let processes = state
+            .mitm_processes
+            .lock()
+            .map_err(|e| format!("状态锁异常: {e}"))?;
+        let endpoint = processes
+            .values()
+            .find(|process| process.running())
+            .map(|process| process.endpoint.clone())
+            .unwrap_or_default();
+        (!processes.is_empty(), endpoint)
+    };
+    Ok(mitm::MitmStatus {
+        available: detection.available,
+        executable: detection.executable,
+        version: detection.version,
+        install_hint: if detection.available {
+            String::new()
+        } else {
+            mitm::install_hint()
+        },
+        ca_path: mitm::ca_path(&app)?,
+        ca_exists: mitm::ca_exists(&app),
+        running,
+        endpoint,
+    })
+}
+
+/// 导出 mitmproxy 的 CA 证书到用户选定路径（dialog 在 UI 侧完成，这里只做复制）。
+/// 应用不代用户写设备系统分区，也不代替点击 Android 设置页（D2）。
+#[tauri::command]
+pub fn export_mitm_ca(app: AppHandle, dest: String) -> Result<(), String> {
+    let source = mitm::ca_path(&app)?;
+    if source.is_empty() || !Path::new(&source).is_file() {
+        return Err(
+            "尚未生成 CA 证书。请先启动一次外部 MITM 采集；mitmdump 首次运行会自动生成证书。".to_string(),
+        );
+    }
+    let dest = dest.trim();
+    if dest.is_empty() {
+        return Err("请选择证书保存路径".to_string());
+    }
+    fs::copy(&source, dest).map_err(|e| format!("导出 CA 证书失败: {e}"))?;
+    capture_flow("mitm.ca", "CA 证书已导出", &format!("dest={dest}"));
+    Ok(())
+}
+
+/// 启动外部 mitmdump：检测 → 预约设备 → 启动进程 → 设代理 → 建会话。
+/// 失败时 mitm::start 已完成回滚（杀进程、删临时文件），设备代理不会被改动。
+#[tauri::command]
+pub fn start_mitm_capture(
+    app: AppHandle,
+    options: mitm::MitmStartOptions,
+    state: State<'_, AppState>,
+) -> Result<NetworkSessionInfo, String> {
+    let serial = options.serial.trim().to_string();
+    if serial.is_empty() {
+        return Err("请先选择一台已授权的设备".to_string());
+    }
+    let adb_path = require_adb()?;
+
+    // 1) D1 v2：先确认内置资源可用，缺失时带准备指引返回，绝不碰设备。
+    let detection = mitm::detect(&app);
+    if !detection.available {
+        return Err(mitm::install_hint());
+    }
+    let confdir = mitm::confdir(&app)?;
+    capture_flow(
+        "mitm.start",
+        "请求启动外部 MITM 采集",
+        &format!("serial={serial} executable={}", detection.executable),
+    );
+
+    // 2) 预约设备：与内建原生采集抢全局代理时由 begin_proxy_start 兜底。
+    let Some(_starting) = state.begin_proxy_start(&serial) else {
+        return Err("该设备正在启动代理采集，请稍候再试".to_string());
+    };
+
+    // 内建原生采集的 ProxyGuard 存在 AnyCapture 内部（不在 state.proxy_guards），
+    // begin_proxy_start 只挡并发启动、不挡已运行的采集，必须单独查，否则两个入口
+    // 会同时写设备代理，停止时互相覆盖成死端口。CDP 不写代理，不在此列。
+    {
+        let captures = state
+            .network_captures
+            .lock()
+            .map_err(|e| format!("状态锁异常: {e}"))?;
+        if captures
+            .values()
+            .any(|capture| capture.is_proxy() && capture.serial() == serial)
+        {
+            return Err(
+                "该设备正在进行内建原生采集。请先停止原生采集，再开始外部 MITM 采集。".to_string(),
+            );
+        }
+    }
+
+    // 3) 互斥：手动代理与 mitm 不能并存；同设备上一轮残留的 mitm 进程直接接管替换
+    //    （前端刷新 / 崩溃后用户手里已没有它的 id，不给清理入口就永远开不了新的）。
+    let stale_ids: Vec<String> = {
+        let guards = state
+            .proxy_guards
+            .lock()
+            .map_err(|e| format!("状态锁异常: {e}"))?;
+        if guards.contains_key(&serial) {
+            return Err(
+                "该设备已有手动设置的代理。请先在「手动 MITM 代理设置」里点「清空」，再开始外部 MITM 采集。"
+                    .to_string(),
+            );
+        }
+        let processes = state
+            .mitm_processes
+            .lock()
+            .map_err(|e| format!("状态锁异常: {e}"))?;
+        processes
+            .values()
+            .filter(|process| process.serial == serial)
+            .map(|process| process.id.clone())
+            .collect()
+    };
+    if !stale_ids.is_empty() {
+        let stale: Vec<_> = {
+            let mut processes = state
+                .mitm_processes
+                .lock()
+                .map_err(|e| format!("状态锁异常: {e}"))?;
+            stale_ids
+                .iter()
+                .filter_map(|id| processes.remove(id))
+                .collect()
+        };
+        // 锁外 drop：ProxyGuard::drop 会跑 adb，不能在持锁时做。
+        for process in stale {
+            let id = process.id.clone();
+            drop(process);
+            if let Ok(mut sessions) = state.network_sessions.lock() {
+                sessions.remove(&id);
+            }
+        }
+        capture_flow("mitm.start", "已接管残留的 mitm 进程", &format!("serial={serial}"));
+    }
+
+    let port = if options.port == 0 {
+        mitm::MITM_PORT
+    } else {
+        options.port
+    };
+    if mitm::port_in_use(port) {
+        return Err(format!(
+            "端口 {port} 已被占用。请关闭占用该端口的程序，或改用其他端口后重试。"
+        ));
+    }
+
+    let id = format!("net-{}", state.next_id());
+    let process = mitm::start(&detection.executable, &serial, &id, port, &adb_path, &confdir)?;
+    let endpoint = process.endpoint.clone();
+    let device_ip = crate::proxy::device_ip(&adb_path, &serial)
+        .map(|ip| ip.to_string())
+        .unwrap_or_default();
+    let session = NetworkSession {
+        requests: Vec::new(),
+        device_ip,
+        label: format!("{} · 外部 MITM", device_label(&serial)),
+        source: "mitm".to_string(),
+        device: serial.clone(),
+        streaming: true,
+    };
+    let info = NetworkSessionInfo {
+        label: format!("{}（{}）", session.label, endpoint),
+        ..network_info(&id, &session)
+    };
+
+    // 锁只在这里短暂持有，不跨进程 IO。若第二把锁失败，process 随函数返回被 drop，
+    // 完整清理进程 / 代理 / 临时文件。
+    let mut sessions = state
+        .network_sessions
+        .lock()
+        .map_err(|e| format!("状态锁异常: {e}"))?;
+    let mut processes = state
+        .mitm_processes
+        .lock()
+        .map_err(|e| format!("状态锁异常: {e}"))?;
+    sessions.insert(id.clone(), session);
+    processes.insert(id.clone(), process);
+    capture_flow(
+        "mitm.start",
+        "外部 MITM 采集已就绪",
+        &format!("id={id} serial={serial} endpoint={endpoint}"),
+    );
+    Ok(info)
+}
+
+/// 停止外部 MITM：先读 JSONL 解析入会话，再 drop `MitmProcess`
+/// （撤代理 → kill + wait → 删临时文件）。解析失败保留临时文件并回报路径。
+/// 返回 `NetworkPollResult` 以便 UI 直接复用现有请求表逻辑，不新增数据源。
+#[tauri::command]
+pub fn stop_mitm_capture(
+    id: String,
+    state: State<'_, AppState>,
+) -> Result<NetworkPollResult, String> {
+    let mut process = {
+        let mut processes = state
+            .mitm_processes
+            .lock()
+            .map_err(|e| format!("状态锁异常: {e}"))?;
+        processes
+            .remove(&id)
+            .ok_or_else(|| "该外部 MITM 采集已停止".to_string())?
+    };
+    let jsonl_path = process.jsonl_path.clone();
+    let endpoint = process.endpoint.clone();
+
+    // 必须在 drop 之前读：drop 会删除临时目录。文件不存在表示抓包期间没有流量，
+    // 这是正常结果，不算解析失败。
+    let text = match fs::read_to_string(&jsonl_path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            process.preserve_temp_dir();
+            return Err(format!(
+                "读取 MITM 抓包结果失败（临时文件保留在 {}，含 token / Cookie，排查完请删除）: {e}",
+                jsonl_path.display()
+            ));
+        }
+    };
+    let mut rows = if text.trim().is_empty() {
+        Vec::new()
+    } else {
+        match mitm::parse_capture_jsonl(&text, &process.serial) {
+            Ok(rows) => rows,
+            Err(e) => {
+                process.preserve_temp_dir();
+                return Err(format!(
+                    "解析 MITM 抓包结果失败（临时文件保留在 {}，含 token / Cookie，排查完请删除）: {e}",
+                    jsonl_path.display()
+                ));
+            }
+        }
+    };
+
+    let (requests, entry_count, added) = {
+        let mut sessions = match state.network_sessions.lock() {
+            Ok(guard) => guard,
+            Err(e) => {
+                // 走到这里 rows 已在内存里但写不回会话，保留临时文件，别让明文抓包结果
+                // 随 process 的 Drop 一起消失。
+                process.preserve_temp_dir();
+                return Err(format!(
+                    "状态锁异常: {e}（临时文件保留在 {}，含 token / Cookie，排查完请删除）",
+                    jsonl_path.display()
+                ));
+            }
+        };
+        let Some(session) = sessions.get_mut(&id) else {
+            process.preserve_temp_dir();
+            return Err(format!(
+                "网络请求会话已失效（临时文件保留在 {}，含 token / Cookie，排查完请删除）",
+                jsonl_path.display()
+            ));
+        };
+        for row in &mut rows {
+            row.index = session.requests.len() as u32;
+        }
+        let added = rows.len() as u32;
+        session.requests.extend(rows);
+        session.streaming = false;
+        (session.requests.clone(), session.requests.len() as u32, added)
+    };
+
+    // 到这里才 drop：先撤代理、再杀进程、最后删临时目录。
+    drop(process);
+    capture_flow(
+        "mitm.stop",
+        "外部 MITM 采集已停止",
+        &format!("id={id} added={added} total={entry_count}"),
+    );
+    Ok(NetworkPollResult {
+        id: id.clone(),
+        requests,
+        status: netcapture::NetworkCaptureStatus {
+            session_id: id,
+            running: false,
+            entry_count,
+            events: 0,
+            target: endpoint,
+            error: String::new(),
+        },
+        added,
+    })
 }
 
 /// Set the device-wide HTTP proxy for the MITM route. The guard is dropped (which clears
