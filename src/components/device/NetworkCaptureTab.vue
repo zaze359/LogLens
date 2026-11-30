@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import { open as openDialog } from '@tauri-apps/plugin-dialog'
+import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog'
 import { openJsonPanel, openProxyPanel, refreshProxyServer, store } from '../../stores/session'
 import { toCurl } from '../../lib/curl'
 import { errorMessage, ipc } from '../../lib/ipc'
 import { reportClientFlow } from '../../lib/error-report'
 import { formatMillis, timeMillis } from '../../lib/time'
 import type {
+  MitmStatus,
   NetworkCaptureStatus,
   NetworkPollResult,
   NetworkRequest,
@@ -26,8 +27,8 @@ const props = defineProps<{ serial: string; active: boolean; connected: boolean 
 const report = ref<ProbeReport | null>(null)
 const probing = ref(false)
 const busy = ref(false)
-/** 哪个通道正在启动/停止，让两个切换按钮只在自己的操作期间显示忙碌文案。 */
-const busyChannel = ref<'cdp' | 'proxy' | ''>('')
+/** 哪个通道正在启动/停止，让各通道的按钮只在自己的操作期间显示忙碌文案。 */
+const busyChannel = ref<'cdp' | 'proxy' | 'mitm' | ''>('')
 const error = ref('')
 
 /** `NetworkSessionInfo` plus the device the capture was started on, so a stale record can be matched to this tab. */
@@ -38,7 +39,7 @@ const statuses = ref<Record<string, NetworkCaptureStatus>>({})
 /**
  * 后端状态确认已经不存在的会话（例如 App 重启后，内存里的 id 指向一条早已不在的记录）。
  * 这类采集不再算作"运行中"：否则 `running` 一直为真，「开始采集」按钮永远置灰，
- * 只能关掉整个日志页才能重来。按通道（`proxy` / `cdp`）汇总，行上的「已停止」用它。
+ * 只能关掉整个日志页才能重来。按通道（`proxy` / `cdp` / `mitm`）汇总，行上的「已停止」用它。
  */
 const staleSources = computed<Record<string, true>>(() => {
   const stale: Record<string, true> = {}
@@ -68,6 +69,10 @@ const proxyInput = ref('')
 const proxyState = ref<ProxyState | null>(null)
 const showAdvanced = ref(false)
 
+/** 外部 MITM 的本机环境状态；由面板打开 / 启动时拉取，不进全局 store。 */
+const mitmStatus = ref<MitmStatus | null>(null)
+const mitmLoading = ref(false)
+
 /**
  * The device that currently owns the proxy / CDP forward. The dialog can switch its picker
  * while a capture is live, so cleanup must target the device the work was started on, not
@@ -79,6 +84,12 @@ const restoreTarget = computed(() => boundSerial.value || props.serial)
 
 /** Empty for CONNECT rows (undecrypted tunnels), which hide the copy button. */
 const curlText = computed(() => (selected.value ? toCurl(selected.value) : ''))
+
+/** 详情面板的结束时刻：与瀑布条用同一套算法，避免两处口径不一致。 */
+const selectedEndLabel = computed(() => {
+  const span = selected.value ? requestSpan(selected.value) : null
+  return span ? formatMillis(span.end) : '—'
+})
 
 let timer: ReturnType<typeof setInterval> | null = null
 /** 清空表格时递增：清空之前发出、清空之后才返回的轮询结果必须丢弃，否则历史会被回填。 */
@@ -112,7 +123,12 @@ const proxyRunning = computed(() =>
     (c) => c.source === 'proxy' && !staleSources.value[c.source] && statuses.value[c.id]?.running
   )
 )
-const running = computed(() => cdpRunning.value || proxyRunning.value)
+const mitmRunning = computed(() =>
+  captures.value.some(
+    (c) => c.source === 'mitm' && !staleSources.value[c.source] && statuses.value[c.id]?.running
+  )
+)
+const running = computed(() => cdpRunning.value || proxyRunning.value || mitmRunning.value)
 const events = computed(() =>
   Object.values(statuses.value).reduce((sum, s) => sum + s.events, 0)
 )
@@ -143,7 +159,24 @@ const canStartProxy = computed(
     proxyLive.value &&
     !proxyRunning.value &&
     !busy.value &&
+    !proxyState.value?.active &&
+    !mitmRunning.value
+)
+/**
+ * 外部 MITM 与内建原生采集抢同一个设备全局代理，必须互斥；
+ * 但 mitmdump 未安装时按钮仍可点，好让 installHint 在点击后直接呈现（AC1）。
+ */
+const mitmStartEnabled = computed(
+  () =>
+    !!props.serial &&
+    props.connected &&
+    !busy.value &&
+    !proxyRunning.value &&
     !proxyState.value?.active
+)
+/** 体检得到的两条 MITM 信任路线，诚实呈现「哪一条不满足」，不谎称可看明文。 */
+const mitmTrustRoutes = computed(() =>
+  (report.value?.routes ?? []).filter((route) => route.id === 'mitm-root' || route.id === 'mitm-debug')
 )
 /** 空表引导文案只提当前在跑的通道，否则只开原生采集的人会被 H5 的说法带偏。 */
 const emptyHint = computed(() => {
@@ -151,6 +184,9 @@ const emptyHint = computed(() => {
     return fileMode.value && requests.value.length === 0
       ? '这份抓包文件里没有解析出请求。'
       : '暂无请求。可以开始 H5 / 原生接口采集，或导入一份 HAR / JSONL 抓包文件。'
+  }
+  if (mitmRunning.value && !cdpRunning.value && !proxyRunning.value) {
+    return '等待外部 MITM 请求…（证书条件不满足时只能看到失败行）'
   }
   if (cdpRunning.value && proxyRunning.value) {
     return '等待设备请求…（在 App 里触发接口调用或打开 H5 页面）'
@@ -185,6 +221,16 @@ const proxyStartHint = computed(() => {
   // 代理是独立功能：没开启时引导用户先去开，而不是替用户偷偷拉起一个监听。
   if (!proxyLive.value) return '请先在顶栏点「代理」并开启代理，再开始原生接口采集'
   if (proxyState.value?.active) return '设备上已有手动代理，先在下方还原再开始'
+  if (mitmRunning.value) return '外部 MITM 采集正在使用设备代理，请先停止'
+  return ''
+})
+const mitmStartHint = computed(() => {
+  if (!props.serial) return '先选择设备'
+  if (!props.connected) return '设备已断开，重连后才能开始新的采集'
+  if (proxyRunning.value) return '内建原生采集正在使用设备代理，请先停止'
+  if (proxyState.value?.active) return '设备上已有手动代理，先在下方清空再开始'
+  if (mitmStatus.value && !mitmStatus.value.available) return mitmStatus.value.installHint
+  if (!mitmStatus.value) return '正在检测内置 mitmdump…'
   return ''
 })
 
@@ -209,34 +255,82 @@ function statusClass(row: NetworkRequest): string {
 function sourceLabel(row: NetworkRequest): string {
   if (row.source === 'cdp') return 'H5'
   if (row.source === 'proxy') return '原生'
+  if (row.source === 'mitm') return 'MITM'
   // The capture that produced this row is no longer live: after the last channel stops,
   // the table keeps showing what was captured and every row honestly reads "已停止".
   if (row.source && staleSources.value[row.source]) return '已停止'
   return '文件'
 }
 
-// ---------- 时间轴：请求按时间排布，拖拽选区间过滤 ----------
+// ---------- 时间轴：请求按「开始 → 结束」的耗时区间排布，拖拽选区间过滤 ----------
 
-/** 轴的跨度永远等于当前全部请求的首尾，过滤只改变表格，不压缩轴本身。 */
+interface RequestSpan {
+  row: NetworkRequest
+  start: number
+  end: number
+}
+
+/** 一条请求占用的时间区间：开始取 timeKey，结束 = 开始 + 耗时（未收到响应时是一个点）。 */
+function requestSpan(row: NetworkRequest): RequestSpan | null {
+  const start = timeMillis(row.timeKey)
+  if (start === null) return null
+  return { row, start, end: start + Math.max(0, row.durationMs || 0) }
+}
+
+const spans = computed<RequestSpan[]>(() =>
+  requests.value.map(requestSpan).filter((item): item is RequestSpan => item !== null)
+)
+
+/** 轴的跨度覆盖全部请求的开始与结束，过滤只改变表格，不压缩轴本身。 */
 const timeBounds = computed(() => {
-  const values = requests.value
-    .map((row) => timeMillis(row.timeKey))
-    .filter((value): value is number => value !== null)
+  const values = spans.value
   if (values.length === 0) return null
-  const start = Math.min(...values)
-  const end = Math.max(...values)
-  // 只有一条请求（或瞬间连发）时给一个最小跨度，否则刻度会全部叠在最左侧。
+  const start = Math.min(...values.map((item) => item.start))
+  const end = Math.max(...values.map((item) => item.end))
+  // 全是零耗时的瞬间请求时给一个最小跨度，否则所有条会叠在最左侧。
   return { start, end: end > start ? end : start + 1000 }
 })
 
-const ticks = computed(() => {
+/** 超过这个泳道数就复用最早结束的泳道，避免并发请求把轴撑得过高。 */
+const MAX_TIMELINE_LANES = 6
+
+/**
+ * 瀑布条：left 是开始时刻，width 是耗时；按开始时刻贪心分配泳道，
+ * 让同一时刻并发的请求各占一行，而不是糊成一根。
+ */
+const bars = computed(() => {
   const bounds = timeBounds.value
   if (!bounds) return []
   const span = bounds.end - bounds.start
-  return requests.value.flatMap((row) => {
-    const at = timeMillis(row.timeKey)
-    return at === null ? [] : [{ row, left: ((at - bounds.start) / span) * 100 }]
-  })
+  const laneEnds: number[] = []
+  return [...spans.value]
+    .sort((a, b) => a.start - b.start || a.end - b.end)
+    .map(({ row, start, end }) => {
+      let lane = laneEnds.findIndex((laneEnd) => laneEnd <= start)
+      if (lane === -1) {
+        if (laneEnds.length < MAX_TIMELINE_LANES) {
+          lane = laneEnds.length
+          laneEnds.push(end)
+        } else {
+          lane = laneEnds.indexOf(Math.min(...laneEnds))
+          laneEnds[lane] = end
+        }
+      } else {
+        laneEnds[lane] = end
+      }
+      return {
+        row,
+        lane,
+        left: ((start - bounds.start) / span) * 100,
+        width: ((end - start) / span) * 100,
+        title: `${row.method} ${row.url}\n${sourceLabel(row)} · ${formatMillis(start)} → ${formatMillis(end)} · 耗时 ${row.durationMs} ms`
+      }
+    })
+})
+
+const timelineHeight = computed(() => {
+  const lanes = bars.value.reduce((max, bar) => Math.max(max, bar.lane + 1), 0)
+  return Math.max(26, lanes * 8 + 10)
 })
 
 /** 拖拽选中的时间区间（毫秒）；null 表示不按时间过滤。 */
@@ -265,8 +359,9 @@ const hasFilters = computed(
 function matchesFilters(row: NetworkRequest): boolean {
   const picked = range.value
   if (picked) {
-    const at = timeMillis(row.timeKey)
-    if (at === null || at < picked.start || at > picked.end) return false
+    // 轴上的条表示「开始 → 结束」，圈选按区间重叠命中，而不是只看开始时刻。
+    const span = requestSpan(row)
+    if (!span || span.end < picked.start || span.start > picked.end) return false
   }
   const text = keyword.value.trim().toLowerCase()
   if (text && !`${row.url} ${row.host} ${row.method}`.toLowerCase().includes(text)) return false
@@ -297,6 +392,28 @@ const filteredRequests = computed(() => {
   if (!range.value && !hasFilters.value) return requests.value
   return requests.value.filter(matchesFilters)
 })
+
+// ---------- 列表 ↔ 时间轴联动 ----------
+
+/** 行身份：source + index，表格行、瀑布条、选中态共用同一个键。 */
+function rowKey(row: NetworkRequest): string {
+  return `${row.source}-${row.index}`
+}
+
+/** 鼠标悬停在哪一行（或哪根条）上：两侧同时亮起，方便对位。 */
+const hoveredRowKey = ref('')
+
+const selectedKey = computed(() => (selected.value ? rowKey(selected.value) : ''))
+
+/** 点时间轴上的条 = 选中该行，并把它滚到表格可见处，避免「选中了却找不到」。 */
+function pickRow(row: NetworkRequest): void {
+  selected.value = row
+  followLatest.value = false
+  void nextTick(() => {
+    const el = tableWrap.value?.querySelector<HTMLElement>(`[data-row-key="${rowKey(row)}"]`)
+    el?.scrollIntoView({ block: 'nearest' })
+  })
+}
 
 function clearFilters(): void {
   keyword.value = ''
@@ -355,6 +472,8 @@ function toggleFollow(): void {
 const strip = ref<HTMLElement | null>(null)
 const dragFrom = ref<number | null>(null)
 const dragTo = ref<number | null>(null)
+/** 按下时落在哪根条上：几乎没拖动的「点击」用它把条和表格行对上。 */
+let dragTarget: HTMLElement | null = null
 
 function ratioAt(event: PointerEvent): number | null {
   const el = strip.value
@@ -368,6 +487,7 @@ function onStripDown(event: PointerEvent): void {
   if (!timeBounds.value) return
   const ratio = ratioAt(event)
   if (ratio === null) return
+  dragTarget = (event.target as HTMLElement | null)?.closest<HTMLElement>('.net-bar') ?? null
   ;(event.currentTarget as HTMLElement).setPointerCapture(event.pointerId)
   dragFrom.value = ratio
   dragTo.value = ratio
@@ -382,13 +502,18 @@ function onStripUp(): void {
   const from = dragFrom.value
   const to = dragTo.value
   const bounds = timeBounds.value
+  const hitBar = dragTarget
   dragFrom.value = null
   dragTo.value = null
+  dragTarget = null
   if (from === null || to === null || !bounds) return
-  // 点一下（几乎没拖动）就是「清除区间」，不用再找按钮。
+  // 点一下（几乎没拖动）：点在条上 = 选中该行，点空白 = 清除区间。
   const width = strip.value?.getBoundingClientRect().width ?? 0
   if (Math.abs(to - from) * width < 6) {
-    clearRange()
+    const key = hitBar?.dataset.rowKey
+    const row = key ? requests.value.find((item) => rowKey(item) === key) : null
+    if (row) pickRow(row)
+    else clearRange()
     return
   }
   const span = bounds.end - bounds.start
@@ -462,9 +587,25 @@ async function pollAll(): Promise<void> {
   const epoch = clearEpoch
   let settled: PromiseSettledResult<NetworkPollResult>[]
   try {
-    settled = await Promise.allSettled(
-      captures.value.map((c) => ipc.pollNetworkCapture(c.id))
-    )
+    // 外部 MITM 的明文在停止时一次性回流，采集期间没有增量缓冲可 poll。
+    // 走 queryNetworkRequests 取同一张会话表的快照，合并逻辑仍只有下面这一份。
+    const pending: Promise<NetworkPollResult>[] = captures.value.map((c) => {
+      if (c.source !== 'mitm') return ipc.pollNetworkCapture(c.id)
+      return ipc.queryNetworkRequests(c.id).then((rows) => ({
+        id: c.id,
+        requests: rows,
+        added: rows.length,
+        status: {
+          sessionId: c.id,
+          running: statuses.value[c.id]?.running ?? false,
+          entryCount: rows.length,
+          events: 0,
+          target: c.label,
+          error: ''
+        }
+      }))
+    })
+    settled = await Promise.allSettled(pending)
   } finally {
     polling = false
   }
@@ -561,6 +702,27 @@ async function pollAll(): Promise<void> {
   }
 }
 
+/** 停止外部 MITM 时把回流的整批请求并入表格，键与轮询结果一致，不会重复。 */
+function upsertRows(rows: NetworkRequest[]): void {
+  if (rows.length === 0) return
+  const byKey = new Map(requests.value.map((row) => [`${row.source}-${row.index}`, row]))
+  for (const row of rows) byKey.set(`${row.source}-${row.index}`, row)
+  requests.value = [...byKey.values()].sort((a, b) =>
+    (a.timeKey || '99:99:99.999').localeCompare(b.timeKey || '99:99:99.999')
+  )
+}
+
+async function refreshMitmStatus(): Promise<void> {
+  mitmLoading.value = true
+  try {
+    mitmStatus.value = await ipc.mitmStatus()
+  } catch (e) {
+    error.value = errorMessage(e)
+  } finally {
+    mitmLoading.value = false
+  }
+}
+
 function beginLive(info: NetworkSessionInfo): void {
   if (fileMode.value || captures.value.length === 0) {
     requests.value = []
@@ -634,7 +796,8 @@ async function prepareLive(): Promise<void> {
       const nextStatuses = { ...statuses.value }
       for (const c of orphans) {
         delete nextStatuses[c.id]
-        void ipc.closeNetworkCapture(c.id).catch(() => {})
+        const cleanup = c.source === 'mitm' ? ipc.stopMitmCapture(c.id) : ipc.closeNetworkCapture(c.id)
+        void cleanup.catch(() => {})
       }
       statuses.value = nextStatuses
       traceFlow('capture.ui.close', '清理失效采集会话', { count: orphans.length })
@@ -723,12 +886,83 @@ async function stopSource(source: 'cdp' | 'proxy'): Promise<void> {
   }
 }
 
+async function startMitm(): Promise<void> {
+  // 内置 mitmdump 资源缺失时按钮仍可点：把 installHint 直接显示出来，让用户知道下一步做什么。
+  if (mitmStatus.value && !mitmStatus.value.available && mitmStartEnabled.value) {
+    error.value = mitmStatus.value.installHint
+    return
+  }
+  if (!mitmStartEnabled.value) return
+  busy.value = true
+  busyChannel.value = 'mitm'
+  error.value = ''
+  try {
+    await prepareLive()
+    beginLive(await ipc.startMitmCapture({ serial: props.serial, port: 0 }))
+    await refreshMitmStatus()
+  } catch (e) {
+    error.value = errorMessage(e)
+    void refreshMitmStatus()
+  } finally {
+    busy.value = false
+    busyChannel.value = ''
+  }
+}
+
+async function stopMitm(): Promise<void> {
+  const targets = captures.value.filter((c) => c.source === 'mitm')
+  if (targets.length === 0) return
+  busy.value = true
+  busyChannel.value = 'mitm'
+  const failures: string[] = []
+  try {
+    for (const c of targets) {
+      try {
+        const result = await ipc.stopMitmCapture(c.id)
+        upsertRows(result.requests)
+        statuses.value = { ...statuses.value, [c.id]: result.status }
+      } catch (e) {
+        // 解析失败时后端保留临时 JSONL 并把路径写进错误，原文展示给用户。
+        failures.push(errorMessage(e))
+        const current = statuses.value[c.id]
+        if (current) statuses.value = { ...statuses.value, [c.id]: { ...current, running: false } }
+      }
+    }
+    if (Object.values(statuses.value).every((s) => !s.running)) stopPolling()
+    await refreshMitmStatus()
+    if (failures.length > 0) {
+      error.value = `停止外部 MITM 采集失败：${failures.join('；')}`
+      traceFlow('capture.ui.stop', '外部 MITM 回流失败', { failures: failures.length })
+    }
+  } finally {
+    busy.value = false
+    busyChannel.value = ''
+  }
+}
+
+async function exportCa(): Promise<void> {
+  error.value = ''
+  try {
+    const dest = await saveDialog({
+      title: '保存 mitmproxy CA 证书',
+      defaultPath: 'mitmproxy-ca-cert.pem',
+      filters: [{ name: '证书文件', extensions: ['pem', 'crt', 'cer'] }]
+    })
+    if (!dest) return
+    await ipc.exportMitmCa(dest)
+  } catch (e) {
+    error.value = errorMessage(e)
+  }
+}
+
 async function closeAll(): Promise<void> {
   stopPolling()
   const failures: string[] = []
   for (const c of captures.value) {
     try {
-      await ipc.closeNetworkCapture(c.id)
+      // mitm 会话在后端另有进程托管，必须走 stop 才会撤代理 / 杀进程 / 删临时文件。
+      if (c.source === 'mitm') await ipc.stopMitmCapture(c.id)
+      else await ipc.closeNetworkCapture(c.id)
     } catch (e) {
       // Best effort; ProxyGuard::drop is the final safety net.
       failures.push(errorMessage(e))
@@ -866,8 +1100,9 @@ watch(
   () => [props.serial, props.active, props.connected] as const,
   async ([serial, active, connected], previous) => {
     if (!active) return
-    // 切到抓包工具时确认代理状态：代理可能在别的地方刚开启/关闭，本工具要据此决定能否开始。
+    // 切到抓包工具时确认代理 / mitmdump 状态：两者都可能在别处刚变化。
     void refreshProxyServer()
+    void refreshMitmStatus()
     if (!serial) {
       report.value = null
       return
@@ -878,6 +1113,8 @@ watch(
       report.value = null
       error.value = ''
       proxyState.value = null
+      mitmStatus.value = null
+      void refreshMitmStatus()
       // The open detail panel shows a request from the previous device.
       selected.value = null
     }
@@ -978,14 +1215,6 @@ defineExpose({ shutdown, isCapturing: running })
             {{ busyChannel === 'cdp' ? '连接中…' : '开始 H5 采集' }}
           </button>
           <button class="btn btn-sm" @click="pickCaptureFile">导入 HAR / JSONL</button>
-          <button
-            class="btn btn-ghost btn-sm"
-            :disabled="requests.length === 0"
-            title="清空请求列表（采集不中断，之后只显示新请求）"
-            @click="clearRequests"
-          >
-            清空
-          </button>
           <div class="spacer" />
           <span v-if="running" class="live-hint">
             <span class="live-dot" />采集中 · {{ events }} 个事件
@@ -1016,7 +1245,115 @@ defineExpose({ shutdown, isCapturing: running })
             <b>H5 采集</b>（WebView CDP）：支持 WebView 内的 HTTPS 明文；不支持 App 的原生接口请求，
             那部分请用原生抓包。
           </li>
+          <li>
+            <b>外部 MITM</b>（mitmdump）：可拿原生 HTTPS 明文，前提是设备信任 mitmproxy CA；
+            与上面的内建原生采集互斥。
+          </li>
         </ul>
+
+        <!-- 外部 MITM 单一入口：环境自检 / CA / 信任条件 / 启停集中在一处 -->
+        <div class="net-mitm">
+          <div class="net-mitm-head">
+            <b>外部 MITM 采集（原生 HTTPS 明文）</b>
+            <span class="muted">
+              {{
+                mitmLoading
+                  ? '检测中…'
+                  : mitmStatus?.available
+                    ? mitmStatus.version
+                      ? `mitmdump ${mitmStatus.version}`
+                      : 'mitmdump 已就绪'
+                    : 'mitmdump 未安装'
+              }}
+            </span>
+          </div>
+          <div class="net-mitm-status">
+            <span class="muted">mitmdump</span>
+            <span :class="mitmStatus?.available ? 'mitm-ok' : 'mitm-warn'">
+              {{
+                mitmStatus?.available
+                  ? mitmStatus.executable || '已找到'
+                  : mitmStatus?.installHint || '正在检测…'
+              }}
+            </span>
+            <span class="muted">CA 证书</span>
+            <span :class="mitmStatus?.caExists ? 'mitm-ok' : 'mitm-warn'">
+              {{
+                mitmStatus?.caExists
+                  ? mitmStatus.caPath
+                  : '未生成；首次启动 mitmdump 会自动生成'
+              }}
+            </span>
+            <span class="muted">设备代理</span>
+            <span :class="mitmRunning ? 'mitm-ok' : 'muted'">
+              {{
+                mitmRunning
+                  ? mitmStatus?.endpoint || '运行中'
+                  : mitmStatus?.running
+                    ? '检测到残留进程，点「开始」可自动清理'
+                    : '未启用'
+              }}
+            </span>
+          </div>
+
+          <div class="net-mitm-actions">
+            <button
+              v-if="mitmRunning"
+              class="btn btn-sm btn-danger-ghost"
+              :disabled="busy"
+              title="读取 JSONL 入会话并撤设备代理、结束 mitmdump、删除临时文件"
+              @click="stopMitm"
+            >
+              {{ busyChannel === 'mitm' ? '停止中…' : '停止外部 MITM 采集' }}
+            </button>
+            <button
+              v-else
+              class="btn btn-sm"
+              :class="{ 'btn-primary': mitmStatus?.available }"
+              :disabled="!mitmStartEnabled || busy"
+              :title="mitmStartHint || undefined"
+              @click="startMitm"
+            >
+              {{ busyChannel === 'mitm' ? '启动中…' : '开始外部 MITM 采集' }}
+            </button>
+            <button
+              class="btn btn-sm"
+              :disabled="!mitmStatus?.caExists"
+              title="导出到本机后按下面的步骤安装到设备"
+              @click="exportCa"
+            >
+              导出 CA 证书
+            </button>
+            <button class="btn btn-ghost btn-sm" :disabled="mitmLoading" @click="refreshMitmStatus">
+              刷新检测
+            </button>
+          </div>
+          <p v-if="mitmStartHint" class="empty-hint warn">{{ mitmStartHint }}</p>
+
+          <div v-if="mitmTrustRoutes.length" class="net-mitm-trust">
+            <p class="empty-hint"><b>设备信任条件：</b>以下结论来自上面的环境体检。</p>
+            <p
+              v-for="route in mitmTrustRoutes"
+              :key="route.id"
+              class="empty-hint"
+              :class="{ warn: !route.available || !route.httpsPlaintext }"
+            >
+              {{ route.label }}：{{ route.available ? (route.httpsPlaintext ? '条件已满足' : '条件待确认') : '条件不满足' }} — {{ route.reason }}
+            </p>
+            <p class="empty-hint warn">
+              有证书固定（CertificatePinner）时即使放行也不会成功；条件不满足时不会看到 HTTPS 明文。
+            </p>
+          </div>
+          <p v-else class="empty-hint">点「运行环境体检」可判断这台设备的 CA 信任条件。</p>
+          <p class="empty-hint">
+            用户 CA 安装：adb push 导出的 pem 到 /sdcard/ → 系统设置 → 安全 → 从存储安装 → 选择 CA 证书。
+            Android 7+ release 包默认不信任用户 CA，还需 APK 声明 &lt;debug-overrides&gt;。
+          </p>
+          <p class="empty-hint">
+            root 设备：按 subject_hash_old 重命名后写入 /system/etc/security/cacerts/（需自行执行，
+            应用不会写系统分区）。停止采集后临时 JSONL 会自动删除，含 token / Cookie，请妥善保管导出文件。
+          </p>
+        </div>
 
         <!-- 请求筛选：与时间轴区间叠加生效，清空后只剩真实请求 -->
         <div v-if="requests.length > 0" class="net-filters">
@@ -1045,20 +1382,30 @@ defineExpose({ shutdown, isCapturing: running })
           </label>
           <button
             v-if="hasFilters || range"
-            class="btn btn-ghost btn-sm"
+            class="btn btn-sm btn-muted"
             @click="resetView"
           >
             清除筛选
           </button>
+          <!-- 清数据放在紧贴表格的筛选栏，不跟顶部采集/导入挤在一起；
+               警示色与「清除筛选」拉开权重，避免误点把已抓请求全清掉。 -->
+          <button
+            class="btn btn-sm btn-warning"
+            title="清空请求列表（采集不中断，之后只显示新请求）"
+            @click="clearRequests"
+          >
+            清空
+          </button>
         </div>
 
-        <!-- 时间轴：请求按时间排布；拖拽选区间过滤，跟随最新可随时开关 -->
+        <!-- 时间轴：横条 = 请求从开始到结束的耗时；拖拽选区间过滤，跟随最新可随时开关 -->
         <div v-if="requests.length > 0" class="net-timeline">
           <div class="net-timeline-head">
-            <span class="muted">时间轴</span>
+            <span class="muted">时间轴 · 条长 = 耗时</span>
             <span v-if="timeBounds" class="muted mono">
               {{ formatMillis(timeBounds.start) }} → {{ formatMillis(timeBounds.end) }}
             </span>
+            <span class="muted">悬停条看开始 / 结束 / 耗时</span>
             <div class="spacer" />
             <span v-if="range" class="net-range-label mono">
               区间 {{ formatMillis(range.start) }} – {{ formatMillis(range.end) }} ·
@@ -1077,18 +1424,34 @@ defineExpose({ shutdown, isCapturing: running })
           <div
             ref="strip"
             class="net-timeline-strip"
-            title="拖拽选择时间区间；点击空白处清除区间"
+            :style="{ height: timelineHeight + 'px' }"
+            title="横条显示请求开始到结束；拖拽选择时间区间，点击空白处清除"
             @pointerdown="onStripDown"
             @pointermove="onStripMove"
             @pointerup="onStripUp"
             @pointercancel="onStripUp"
           >
             <span
-              v-for="tick in ticks"
-              :key="tick.row.source + '-' + tick.row.index"
-              class="net-tick"
-              :class="tick.row.source"
-              :style="{ left: tick.left + '%' }"
+              v-for="bar in bars"
+              :key="rowKey(bar.row)"
+              class="net-bar"
+              :class="[
+                bar.row.source,
+                {
+                  picked: selectedKey === rowKey(bar.row),
+                  hot: hoveredRowKey === rowKey(bar.row),
+                  dim: !!selectedKey && selectedKey !== rowKey(bar.row)
+                }
+              ]"
+              :style="{
+                left: bar.left + '%',
+                width: bar.width + '%',
+                top: bar.lane * 8 + 3 + 'px'
+              }"
+              :title="bar.title"
+              :data-row-key="rowKey(bar.row)"
+              @mouseenter="hoveredRowKey = rowKey(bar.row)"
+              @mouseleave="hoveredRowKey = ''"
             />
             <span
               v-if="selectedBand"
@@ -1139,9 +1502,15 @@ defineExpose({ shutdown, isCapturing: running })
             <tbody>
               <tr
                 v-for="row in filteredRequests"
-                :key="row.source + '-' + row.index"
-                :class="{ picked: selected?.index === row.index && selected?.source === row.source }"
+                :key="rowKey(row)"
+                :data-row-key="rowKey(row)"
+                :class="{
+                  picked: selectedKey === rowKey(row),
+                  hot: hoveredRowKey === rowKey(row)
+                }"
                 @click="selected = row"
+                @mouseenter="hoveredRowKey = rowKey(row)"
+                @mouseleave="hoveredRowKey = ''"
               >
                 <td class="mono">{{ row.timeKey || row.startedAt || '—' }}</td>
                 <td><span class="net-source" :class="row.source">{{ sourceLabel(row) }}</span></td>
@@ -1171,11 +1540,11 @@ defineExpose({ shutdown, isCapturing: running })
             <div class="form-row">
               <span class="form-label">代理</span>
               <input v-model="proxyInput" class="select mono" style="flex: 1" placeholder="例如 10.0.0.2:8080" />
-              <button class="btn btn-sm" :disabled="!serial || !proxyInput" @click="configureProxy">设置</button>
-              <button class="btn btn-sm" :disabled="!proxyState?.active" @click="restoreProxy">清空</button>
+              <button class="btn btn-sm" :disabled="mitmRunning || !serial || !proxyInput" @click="configureProxy">设置</button>
+              <button class="btn btn-sm" :disabled="mitmRunning || !proxyState?.active" @click="restoreProxy">清空</button>
             </div>
             <p class="empty-hint">
-              这里是给 Charles / mitmproxy 等外部工具手动指向设备用的；上面「原生接口采集」会自动设置代理，停止时统一清空为直连，两者不要同时用。
+              这里是给 Charles / Fiddler 等外部工具手动指向设备用的；上面「原生接口采集」与「外部 MITM 采集」都会自动设置代理，停止时统一清空为直连，三者不要同时用。
               Android 7+ 的 release 包不信任用户 CA，HTTPS 明文仍取决于证书条件。
             </p>
             <p v-if="proxyState?.active" class="empty-hint warn mono">
@@ -1220,7 +1589,8 @@ defineExpose({ shutdown, isCapturing: running })
         <p class="net-drawer-url mono">{{ selected.url }}</p>
         <dl class="kv">
           <dt>来源</dt><dd>{{ sourceLabel(selected) }}</dd>
-          <dt>时间</dt><dd class="mono">{{ selected.timeKey || selected.startedAt || '—' }}</dd>
+          <dt>开始</dt><dd class="mono">{{ selected.timeKey || selected.startedAt || '—' }}</dd>
+          <dt>结束</dt><dd class="mono">{{ selectedEndLabel }}</dd>
           <dt>耗时</dt><dd class="mono">{{ selected.durationMs }} ms</dd>
           <dt>大小</dt><dd class="mono">{{ formatSize(selected.responseSize) }}</dd>
           <dt>类型</dt><dd class="mono">{{ selected.mimeType || '—' }}</dd>

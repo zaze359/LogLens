@@ -831,19 +831,36 @@ mark { background: rgba(250, 204, 21, .3); color: #ffe9a3; border-radius: 2px; }
 .net-timeline-head .btn.on { color: var(--ok); border-color: rgba(52, 211, 153, .45); }
 .net-range-label { display: inline-flex; align-items: center; gap: 6px; color: var(--text-dim); }
 .net-timeline-strip {
-  position: relative; height: 26px; border: 1px solid var(--border); border-radius: 6px;
+  position: relative; min-height: 26px; border: 1px solid var(--border); border-radius: 6px;
   background: var(--bg-1); cursor: crosshair; overflow: hidden;
   touch-action: none; user-select: none;
 }
 .net-timeline-strip::before {
-  content: ''; position: absolute; left: 0; right: 0; top: 50%; border-top: 1px dashed var(--border);
+  content: ''; position: absolute; left: 0; right: 0; bottom: 4px; border-top: 1px dashed var(--border);
 }
-.net-tick {
-  position: absolute; top: 4px; bottom: 4px; width: 2px; margin-left: -1px;
-  border-radius: 1px; background: var(--text-faint);
+/* 瀑布条：左端 = 开始，右端 = 结束，长度即耗时；泳道按 top 分层避免并发请求糊成一片。 */
+.net-bar {
+  position: absolute; height: 5px; min-width: 2px; border-radius: 2px;
+  background: var(--text-faint);
 }
-.net-tick.proxy { background: var(--accent); }
-.net-tick.cdp { background: var(--ok); }
+.net-bar.proxy { background: var(--accent); }
+.net-bar.cdp { background: var(--ok); }
+.net-bar.mitm { background: var(--warning); }
+.net-bar { cursor: pointer; }
+/* 条只有 5px 高，靠伪元素把可点/可悬停的高度撑到泳道间距，别让人瞄不准。 */
+.net-bar::after { content: ''; position: absolute; left: 0; right: 0; top: -1px; bottom: -1px; }
+.net-bar:hover { filter: brightness(1.4); }
+/* 联动：选中时其余条淡出，悬停 / 选中的条恢复不透明，一眼看清对应关系。
+   .dim 必须排在 .hot/.picked 之前，否则同优先级下会把悬停提亮覆盖掉。
+   悬停 = 中性白描边（临时、轻），选中 = 强调蓝圈 + 光晕（持久、重），两种状态用色系区分，
+   悬停在已选中的条上时保持蓝色选中态，不被白色覆盖。 */
+.net-bar.dim { opacity: .22; }
+.net-bar.hot { opacity: 1; filter: brightness(1.6); box-shadow: 0 0 0 1px rgba(255, 255, 255, .8); }
+.net-bar.picked {
+  z-index: 3; opacity: 1; filter: brightness(1.35);
+  /* 深色间隙 + 2px 蓝圈：与白描边的悬停态明确区分；2px 是为了不压到相邻泳道（间距 8px）。 */
+  box-shadow: 0 0 0 1px #0b0f14, 0 0 0 2px var(--accent), 0 0 7px rgba(56, 189, 248, .7);
+}
 .net-band {
   position: absolute; top: 0; bottom: 0; pointer-events: none;
   background: rgba(56, 189, 248, .16);
@@ -865,7 +882,9 @@ mark { background: rgba(250, 204, 21, .3); color: #ffe9a3; border-radius: 2px; }
 .net-table td { padding: 5px 9px; border-bottom: 1px solid var(--border-soft); white-space: nowrap; }
 .net-table tbody tr { cursor: pointer; }
 .net-table tbody tr:hover { background: var(--bg-2); }
-.net-table tbody tr.picked { background: var(--accent-soft); }
+/* 悬停 = 中性灰底（临时）；选中 = 蓝底 + 左侧实心蓝条（持久）。底色色系不同，不会混淆。 */
+.net-table tbody tr.hot { background: var(--bg-2); box-shadow: inset 2px 0 0 var(--border); }
+.net-table tbody tr.picked { background: var(--accent-soft); box-shadow: inset 3px 0 0 var(--accent); }
 .net-url { max-width: 460px; overflow: hidden; text-overflow: ellipsis; }
 /* 失败行会把完整错误塞进状态列：截断显示，全文留给 title，否则整张表被一条错误撑宽 */
 .net-status-text { display: inline-block; max-width: 240px; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
@@ -875,14 +894,14 @@ mark { background: rgba(250, 204, 21, .3); color: #ffe9a3; border-radius: 2px; }
 .net-error { color: var(--danger); }
 .net-fail { color: var(--danger); }
 
-/* ---------- 抓包请求详情：右侧抽屉，交互对齐日志详情（点行看全文，不在行下展开） */
-.net-body { position: relative; flex: 1; min-height: 0; display: flex; }
+/* ---------- 抓包请求详情：右侧独立一列，与列表并排，不遮挡内容 ---------- */
+.net-body { position: relative; flex: 1; min-height: 0; display: flex; gap: 10px; }
 .net-main { flex: 1; min-width: 0; overflow-y: auto; }
 .net-drawer {
-  position: absolute; top: 0; right: 0; bottom: 0; width: min(640px, 52%);
-  display: flex; flex-direction: column; z-index: 15;
+  /* 并排而不是覆盖：窗口宽时最多 520px，窄时按比例收，列表始终留得住。 */
+  flex: 0 0 clamp(300px, 40%, 520px); min-width: 0; align-self: stretch;
+  display: flex; flex-direction: column; overflow: hidden;
   background: var(--bg-1); border: 1px solid var(--border); border-radius: 8px;
-  box-shadow: -14px 0 32px rgba(0, 0, 0, .35);
 }
 .net-drawer-head {
   flex: none; display: flex; align-items: center; gap: 8px; padding: 8px 10px;
