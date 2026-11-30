@@ -1,49 +1,147 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import { flattenJson, parseJsonBody } from '../lib/json'
+import { parseJsonAsync } from '../lib/json-async'
+import type { JsonParsePayload } from '../lib/json-async'
 import type { JsonLine } from '../lib/json'
 
 /**
  * 通用 JSON 查看器：正文来自抓包时直接进入格式化树视图，空白打开时停在原文方便粘贴；
  * 「原文 / 格式化」可随时切换，支持逐节点折叠与复制。不是合法 JSON 时格式化按钮不可用，
  * 始终按原文展示、不改动内容。
+ *
+ * 解析/格式化放到 worker 里做：原文大时同步解析会卡死主线程，连 loading 都画不出来。
  */
 const props = defineProps<{ text: string; label: string }>()
 
 type ViewMode = 'raw' | 'pretty'
 
-/** 带正文进来（抓包详情）就直接看格式化结果；否则留在原文，等待用户粘贴。 */
-function preferredMode(text: string): ViewMode {
-  return text.trim() && parseJsonBody(text).ok ? 'pretty' : 'raw'
-}
-
-const mode = ref<ViewMode>(preferredMode(props.text))
+const mode = ref<ViewMode>('raw')
 /** 本地可编辑的正文。面板里允许用户粘贴任意 JSON，不能改动 prop。 */
 const source = ref(props.text)
 /** 折叠状态的容器 path 集合；换一条正文时清空，避免沿用上一次的折叠位置。 */
 const collapsed = ref<Set<string>>(new Set())
 const copied = ref(false)
+/** 后台解析中：原文仍可编辑/复制，只是格式化按钮不可用。 */
+const parsing = ref(false)
+/** 与 parsedSource 对应的结果；编辑后到新结果返回前一律视为未解析。 */
+const parsedSource = ref<string | null>(null)
+const result = ref<JsonParsePayload | null>(null)
+/** 外部传入新正文时，解析成功后自动切到格式化视图；用户自己编辑不切。 */
+let autoSwitch = !!props.text.trim()
+/** 超过这个行数先收起顶层容器，否则几十万行 DOM 一样会把界面卡住。 */
+const RENDER_LIMIT = 5000
+/** 超过这个行数改用按需渲染：DOM 只保留视口附近的几十行，全部展开也不卡。 */
+const VIRTUAL_THRESHOLD = 2000
+const ROW_H = 19
+const OVERSCAN = 8
+const autoFolded = ref(false)
+let wasHuge = false
+let controller: AbortController | null = null
+let debounceTimer: ReturnType<typeof setTimeout> | null = null
 let copyTimer: ReturnType<typeof setTimeout> | null = null
 
-const parsed = computed(() => parseJsonBody(source.value))
-const isJson = computed(() => parsed.value.ok && !!source.value.trim())
+const isJson = computed(
+  () => !!result.value?.ok && parsedSource.value === source.value && !!source.value.trim()
+)
 /** 格式化视图要展示的行：祖先被折叠的整段隐藏，折叠容器自身的闭合行也隐藏。 */
 const lines = computed(() => {
-  if (!isJson.value || parsed.value.value === null) return []
+  if (!isJson.value) return []
   const folded = collapsed.value
-  return flattenJson(parsed.value.value).filter(
+  return (result.value?.lines ?? []).filter(
     (line) =>
       !line.ancestors.some((path) => folded.has(path)) &&
       !(line.kind.startsWith('close') && folded.has(line.path))
   )
 })
 const allContainerPaths = computed(() =>
-  flattenJson(parsed.value.value ?? null).filter(isOpen).map((line) => line.path)
+  (result.value?.lines ?? []).filter(isOpen).map((line) => line.path)
 )
 /** 复制按钮取的文本：格式化视图给规范缩进的 JSON，原文视图给正在编辑的原样字符串。 */
 const copyText = computed(() =>
-  mode.value === 'pretty' && isJson.value ? parsed.value.formatted : source.value
+  mode.value === 'pretty' && isJson.value ? result.value!.formatted : source.value
 )
+
+/**
+ * 行数暴涨时默认收起顶层容器：解析已经在 worker 里做了，但几十万行 DOM 仍然会卡死渲染。
+ * 只在从「普通」变成「超大」时收一次，用户手动展开后继续编辑不会被反复折叠。
+ */
+function applyFoldLimit(data: JsonParsePayload): void {
+  const huge = data.lines.length > RENDER_LIMIT
+  if (huge && !wasHuge) {
+    const top = data.lines.filter((line) => isOpen(line) && line.depth === 1)
+    const roots = top.length ? top : data.lines.filter((line) => isOpen(line) && line.depth === 0)
+    collapsed.value = new Set(roots.map((line) => line.path))
+    autoFolded.value = true
+  } else if (!huge) {
+    autoFolded.value = false
+  }
+  wasHuge = huge
+}
+
+/** 取消尚未完成的解析：旧任务占着 worker 时，新正文要等它跑完才出结果。 */
+function cancelPending(): void {
+  if (controller) {
+    controller.abort()
+    controller = null
+  }
+  if (debounceTimer) {
+    clearTimeout(debounceTimer)
+    debounceTimer = null
+  }
+}
+
+/** 原文变化后重新解析。连续输入做 250ms 防抖，外部换正文则立即开始。 */
+function scheduleParse(immediate: boolean): void {
+  cancelPending()
+  const text = source.value
+  if (!text.trim()) {
+    parsedSource.value = text
+    result.value = null
+    parsing.value = false
+    autoSwitch = false
+    autoFolded.value = false
+    wasHuge = false
+    return
+  }
+  parsing.value = true
+  const run = async (): Promise<void> => {
+    const ctrl = new AbortController()
+    controller = ctrl
+    try {
+      const data = await parseJsonAsync(text, ctrl.signal)
+      if (source.value !== text) return // 结果过期（防抖期间又改了原文）
+      parsedSource.value = text
+      result.value = data
+      applyFoldLimit(data)
+      if (autoSwitch) {
+        mode.value = data.ok ? 'pretty' : 'raw'
+        autoSwitch = false
+      }
+    } catch (error) {
+      if ((error as Error)?.name === 'AbortError' || source.value !== text) return
+      parsedSource.value = text
+      result.value = { ok: false, formatted: text, error: String(error), lines: [] }
+      if (autoSwitch) {
+        mode.value = 'raw'
+        autoSwitch = false
+      }
+    } finally {
+      if (controller === ctrl) {
+        controller = null
+        parsing.value = false
+      }
+    }
+  }
+  if (immediate) void run()
+  else debounceTimer = setTimeout(() => { debounceTimer = null; void run() }, 250)
+}
+
+function onSourceInput(event: Event): void {
+  source.value = (event.target as HTMLTextAreaElement).value
+  copied.value = false
+  autoSwitch = false // 用户自己在编辑，解析完不要把他拽回格式化视图
+  scheduleParse(false)
+}
 
 function isOpen(line: JsonLine): boolean {
   return line.kind === 'open-object' || line.kind === 'open-array'
@@ -72,6 +170,7 @@ function toggle(path: string): void {
 
 function expandAll(): void {
   collapsed.value = new Set()
+  autoFolded.value = false
 }
 
 function collapseAll(): void {
@@ -80,8 +179,11 @@ function collapseAll(): void {
 
 function setMode(next: ViewMode): void {
   if (next === 'pretty' && !isJson.value) return
+  autoSwitch = false // 用户主动切了视图，解析完成不再覆盖他的选择
   mode.value = next
 }
+
+scheduleParse(true)
 
 /* ---------- 关键字搜索：高亮所有命中，并把当前命中滚动到视野中间 ---------- */
 
@@ -105,25 +207,21 @@ const query = ref('')
 /** 当前命中的序号；命中的集合会随折叠 / 编辑 / 切换视图变化，比较时统一走 activeHit。 */
 const matchIndex = ref(0)
 const tree = ref<HTMLElement | null>(null)
+const scrollTop = ref(0)
+const viewportHeight = ref(420)
 const rawEditor = ref<HTMLTextAreaElement | null>(null)
 const rawLayer = ref<HTMLElement | null>(null)
 
 /** 格式化视图：逐行切段，key 与 value 都参与匹配。 */
 const prettySearch = computed<{ rows: SearchRow[]; hits: Hit[] }>(() => {
   const needle = query.value.trim().toLowerCase()
+  // 没输入关键字时不构造逐行 Segment 数组：几十万行时这里也会卡一下。
+  if (!needle) return { rows: [], hits: [] }
   const hits: Hit[] = []
-  const rows = lines.value.map((line, index) => {
-    if (!needle) {
-      return {
-        key: line.key === null ? [] : [{ text: line.key, hit: -1 }],
-        value: [{ text: line.text, hit: -1 }]
-      }
-    }
-    return {
-      key: line.key === null ? [] : splitHits(line.key, needle, index, hits),
-      value: splitHits(line.text, needle, index, hits)
-    }
-  })
+  const rows = lines.value.map((line, index) => ({
+    key: line.key === null ? [] : splitHits(line.key, needle, index, hits),
+    value: splitHits(line.text, needle, index, hits)
+  }))
   return { rows, hits }
 })
 
@@ -148,6 +246,37 @@ const rawSearch = computed<{ segments: Segment[]; hits: Hit[] }>(() => {
 })
 
 const rows = computed(() => prettySearch.value.rows)
+/** 长列表走虚拟滚动；索引仍按完整 lines 计算，搜索命中/折叠路径不受影响。 */
+const virtual = computed(() => lines.value.length > VIRTUAL_THRESHOLD)
+const startIndex = computed(() =>
+  virtual.value ? Math.max(0, Math.floor(scrollTop.value / ROW_H) - OVERSCAN) : 0
+)
+const endIndex = computed(() =>
+  virtual.value
+    ? Math.min(
+        lines.value.length,
+        startIndex.value + Math.ceil(viewportHeight.value / ROW_H) + OVERSCAN * 2
+      )
+    : lines.value.length
+)
+const renderRows = computed(() => {
+  const withSearch = !!query.value.trim()
+  const items: Array<{ line: JsonLine; row: SearchRow | null; index: number }> = []
+  for (let i = startIndex.value; i < endIndex.value; i++) {
+    items.push({ line: lines.value[i], row: withSearch ? rows.value[i] : null, index: i })
+  }
+  return items
+})
+
+/** 无搜索时直接取原文片段，避免为每一行都分配 Segment 对象。 */
+function keySegments(line: JsonLine, row: SearchRow | null): Segment[] {
+  if (row) return row.key
+  return line.key === null ? [] : [{ text: line.key, hit: -1 }]
+}
+function valueSegments(line: JsonLine, row: SearchRow | null): Segment[] {
+  if (row) return row.value
+  return [{ text: line.text, hit: -1 }]
+}
 const rawSegments = computed(() => rawSearch.value.segments)
 /** 两种视图共用计数与 ↑/↓，切换视图后从新视图的第一个命中开始。 */
 const hits = computed(() => (mode.value === 'raw' ? rawSearch.value.hits : prettySearch.value.hits))
@@ -211,6 +340,13 @@ function syncRawScroll(): void {
   layer.scrollLeft = editor.scrollLeft
 }
 
+function onTreeScroll(): void {
+  const el = tree.value
+  if (!el || !virtual.value) return
+  scrollTop.value = el.scrollTop
+  viewportHeight.value = el.clientHeight || viewportHeight.value
+}
+
 function scrollToActive(): void {
   const hit = hits.value[activeHit.value]
   if (!hit) return
@@ -218,8 +354,15 @@ function scrollToActive(): void {
     scrollRawTo(hit.start)
     return
   }
-  const line = tree.value?.querySelector<HTMLElement>(`[data-line="${hit.line}"]`)
-  line?.scrollIntoView({ block: 'center' })
+  const el = tree.value
+  if (!el) return
+  if (virtual.value) {
+    // 目标行可能还没渲染，直接按固定行高定位滚动条，不用 querySelector。
+    el.scrollTop = Math.max(0, hit.line * ROW_H - el.clientHeight / 2)
+    scrollTop.value = el.scrollTop
+    return
+  }
+  el.querySelector<HTMLElement>(`[data-line="${hit.line}"]`)?.scrollIntoView({ block: 'center' })
 }
 
 function stepHit(delta: number): void {
@@ -244,6 +387,33 @@ watch(mode, () => {
   if (query.value.trim()) void nextTick(scrollToActive)
 })
 
+/* 虚拟滚动：视口高度随全屏/折叠变化，重新测量后再决定渲染哪一段。 */
+let treeObserver: ResizeObserver | null = null
+watch(virtual, (on) => {
+  treeObserver?.disconnect()
+  treeObserver = null
+  if (!on) return
+  void nextTick(() => {
+    const el = tree.value
+    if (!el) return
+    viewportHeight.value = el.clientHeight || viewportHeight.value
+    scrollTop.value = el.scrollTop
+    if (typeof ResizeObserver === 'undefined') return
+    treeObserver = new ResizeObserver(() => {
+      if (tree.value) viewportHeight.value = tree.value.clientHeight || viewportHeight.value
+    })
+    treeObserver.observe(el)
+  })
+})
+
+// 折叠/展开会改变总高度，浏览器可能自动钳制 scrollTop，同步回状态避免窗口停在旧位置。
+watch(() => lines.value.length, () => {
+  if (!virtual.value) return
+  void nextTick(() => {
+    if (tree.value) scrollTop.value = tree.value.scrollTop
+  })
+})
+
 async function copy(): Promise<void> {
   const text = copyText.value
   if (!text) return
@@ -264,14 +434,20 @@ watch(
     source.value = text
     collapsed.value = new Set()
     copied.value = false
-    mode.value = preferredMode(text)
+    // 先停在原文，等 worker 解析完再决定是否自动进格式化视图。
+    mode.value = 'raw'
     query.value = ''
     matchIndex.value = 0
+    autoSwitch = !!text.trim()
+    autoFolded.value = false
+    wasHuge = false
+    scheduleParse(true)
   }
 )
 
-// 用户编辑后原文变成合法 JSON 时，若停在格式化视图则自然跟着重算；无需额外处理。
 onBeforeUnmount(() => {
+  cancelPending()
+  treeObserver?.disconnect()
   if (copyTimer) clearTimeout(copyTimer)
 })
 </script>
@@ -280,12 +456,25 @@ onBeforeUnmount(() => {
   <div class="jv">
     <div class="jv-toolbar">
       <span v-if="label" class="jv-label">{{ label }}</span>
+      <span v-if="parsing" class="jv-loading" role="status">
+        <span class="jv-spinner" aria-hidden="true" />解析中…
+      </span>
+      <span
+        v-if="autoFolded && mode === 'pretty'"
+        class="muted jv-note"
+        title="节点过多，已自动收起顶层容器；需要时点「全部展开」"
+      >已自动收起顶层</span>
+      <span
+        v-if="virtual && mode === 'pretty'"
+        class="muted jv-note"
+        title="长列表按需渲染可见行，全部展开也不会一次生成几十万 DOM"
+      >按需渲染</span>
       <button class="jv-view" :class="{ on: mode === 'raw' }" @click="setMode('raw')">原文</button>
       <button
         class="jv-view"
         :class="{ on: mode === 'pretty' }"
-        :disabled="!isJson"
-        :title="isJson ? '格式化随意贴入的 JSON' : '不是合法 JSON，无法格式化'"
+        :disabled="!isJson || parsing"
+        :title="parsing ? '大文本解析中，请稍候' : isJson ? '格式化随意贴入的 JSON' : '不是合法 JSON，无法格式化'"
         @click="setMode('pretty')"
       >
         格式化
@@ -324,7 +513,7 @@ onBeforeUnmount(() => {
         <button class="btn btn-ghost btn-sm" title="展开全部节点" @click="expandAll">全部展开</button>
         <button class="btn btn-ghost btn-sm" title="收起全部节点" @click="collapseAll">全部收起</button>
       </template>
-      <span v-else-if="!isJson" class="muted jv-note">非 JSON，仅显示原文</span>
+      <span v-else-if="!isJson && !parsing" class="muted jv-note">非 JSON，仅显示原文</span>
       <span class="spacer" />
       <button
         class="btn btn-ghost btn-sm"
@@ -342,56 +531,74 @@ onBeforeUnmount(() => {
       <pre ref="rawLayer" class="jv-edit jv-edit-layer mono" aria-hidden="true"><span v-for="(segment, si) in rawSegments" :key="si" :class="{ 'jv-hit': segment.hit >= 0, current: segment.hit === activeHit }">{{ segment.text }}</span></pre>
       <textarea
         ref="rawEditor"
-        v-model="source"
+        :value="source"
         class="jv-edit jv-edit-input mono"
         spellcheck="false"
+        @input="onSourceInput"
         @scroll="syncRawScroll"
       />
     </div>
 
-    <div v-else ref="tree" class="jv-tree mono">
+    <div
+      v-else
+      ref="tree"
+      class="jv-tree mono"
+      :class="{ virtual }"
+      @scroll="onTreeScroll"
+    >
+      <div v-if="virtual" class="jv-spacer" :style="{ height: startIndex * ROW_H + 'px' }" />
       <div
-        v-for="(line, i) in lines"
-        :key="i"
+        v-for="item in renderRows"
+        :key="item.index"
         class="jv-line"
-        :data-line="i"
-        :style="{ paddingLeft: line.depth * 14 + 'px' }"
+        :data-line="item.index"
+        :style="{ paddingLeft: item.line.depth * 14 + 'px' }"
       >
         <button
-          v-if="isOpen(line)"
+          v-if="isOpen(item.line)"
           class="jv-caret"
-          :class="{ open: !isCollapsed(line.path) }"
-          :title="isCollapsed(line.path) ? '展开节点' : '收起节点'"
-          @click="toggle(line.path)"
+          :class="{ open: !isCollapsed(item.line.path) }"
+          :title="isCollapsed(item.line.path) ? '展开节点' : '收起节点'"
+          @click="toggle(item.line.path)"
         />
         <span v-else class="jv-caret-space" />
 
-        <template v-if="line.key !== null">
-          <span class="jv-key">"<span
-            v-for="(segment, si) in rows[i].key"
+        <template v-if="item.line.key !== null">
+          <span class="jv-key" :title="virtual ? item.line.key : undefined">"<span
+            v-for="(segment, si) in keySegments(item.line, item.row)"
             :key="si"
             :class="{ 'jv-hit': segment.hit >= 0, current: segment.hit === activeHit }"
           >{{ segment.text }}</span>"</span><span class="jv-punc">: </span>
         </template>
 
-        <template v-if="isOpen(line)">
-          <span class="jv-punc">{{ line.kind === 'open-array' ? '[' : '{' }}</span>
-          <span v-if="isCollapsed(line.path)" class="jv-folded">
-            … {{ line.count }} {{ line.kind === 'open-array' ? '项' : '个字段' }}
-            <span class="jv-punc">{{ line.kind === 'open-array' ? ']' : '}' }}</span>
+        <template v-if="isOpen(item.line)">
+          <span class="jv-punc">{{ item.line.kind === 'open-array' ? '[' : '{' }}</span>
+          <span v-if="isCollapsed(item.line.path)" class="jv-folded">
+            … {{ item.line.count }} {{ item.line.kind === 'open-array' ? '项' : '个字段' }}
+            <span class="jv-punc">{{ item.line.kind === 'open-array' ? ']' : '}' }}</span>
           </span>
         </template>
-        <span v-else-if="line.kind.startsWith('close')" class="jv-punc">
-          {{ line.kind === 'close-array' ? ']' : '}' }}
+        <span v-else-if="item.line.kind.startsWith('close')" class="jv-punc">
+          {{ item.line.kind === 'close-array' ? ']' : '}' }}
         </span>
-        <span v-else class="jv-value" :class="`jv-${line.valueType}`"><span
-          v-for="(segment, si) in rows[i].value"
+        <span
+          v-else
+          class="jv-value"
+          :class="`jv-${item.line.valueType}`"
+          :title="virtual ? item.line.text : undefined"
+        ><span
+          v-for="(segment, si) in valueSegments(item.line, item.row)"
           :key="si"
           :class="{ 'jv-hit': segment.hit >= 0, current: segment.hit === activeHit }"
         >{{ segment.text }}</span></span>
 
-        <span v-if="showComma(line)" class="jv-punc">,</span>
+        <span v-if="showComma(item.line)" class="jv-punc">,</span>
       </div>
+      <div
+        v-if="virtual"
+        class="jv-spacer"
+        :style="{ height: (lines.length - endIndex) * ROW_H + 'px' }"
+      />
     </div>
   </div>
 </template>
