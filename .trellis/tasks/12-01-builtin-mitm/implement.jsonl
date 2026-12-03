@@ -1,0 +1,9 @@
+{"file": ".trellis/spec/backend/index.md", "reason": "backend 模块、IPC 命令与测试命令入口"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "Result<_, String> 与中文用户消息约定"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "线程/监听生命周期、无新依赖需论证、单测要求"}
+{"file": ".trellis/spec/backend/logging-guidelines.md", "reason": "proxy 日志与明文脱敏约定"}
+{"file": ".trellis/spec/frontend/type-safety.md", "reason": "types.ts 镜像 Rust wire type"}
+{"file": ".trellis/tasks/12-01-builtin-mitm/prd.md", "reason": "本任务需求与验收标准"}
+{"file": ".trellis/tasks/12-01-builtin-mitm/design.md", "reason": "落点、泛型化重构范围、证书规则与删除清单"}
+{"file": ".trellis/tasks/11-24-mitmproxy-integration/prd.md", "reason": "被替代方案的历史决策（D1/D2/CA 边界）"}
+{"file": ".trellis/tasks/12-01-builtin-mitm/implement.md", "reason": "已交付内容、验证结果与真机待验清单"}
