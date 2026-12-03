@@ -34,6 +34,7 @@ use crate::adb;
 use crate::cdp::hms_from_wall_time;
 use crate::netcapture::{NetworkCaptureStatus, ProxyGuard};
 use crate::network::{redact, split_url, HttpHeader, NetworkRequest};
+use crate::tls;
 use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -52,6 +53,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// 2 MB 覆盖绝大多数排查场景，同时限制每条请求常驻 WebView 的内存。
 const MAX_BODY: usize = 2 * 1024 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_millis(500);
+/// A TLS handshake arrives as several round trips; the 500ms relay timeout would cut it.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a decrypted connection may sit idle between two requests before we close it.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Proxy diagnostics also go to a file: `tauri dev` relays stderr through a pipe, so a
 /// session started from an IDE or another shell can hide every `[proxy]` line.
@@ -107,13 +112,11 @@ struct ProxyBuffer {
     error: String,
 }
 
-/// Read the TLS Server Name Indication out of a ClientHello.
+/// Locate the extensions block of a ClientHello, or `None` if this is not one.
 ///
 /// Layout: TLS record (5) → handshake header (4) → version (2) + random (32) +
-/// session id + cipher suites + compression methods → extensions, where extension
-/// `0x0000` carries the ServerNameList. Returns None for anything that is not a
-/// parseable ClientHello; a proxy must never break traffic because of its own parser.
-pub fn parse_sni(data: &[u8]) -> Option<String> {
+/// session id + cipher suites + compression methods → extensions.
+fn client_hello_extensions(data: &[u8]) -> Option<&[u8]> {
     if data.len() < 43 || data[0] != 0x16 || data[5] != 0x01 {
         return None;
     }
@@ -139,24 +142,34 @@ pub fn parse_sni(data: &[u8]) -> Option<String> {
     let extensions_len = u16::from_be_bytes([data[p], data[p + 1]]) as usize;
     p += 2;
     let end = (p + extensions_len).min(data.len());
-    while p + 4 <= end {
-        let ext_type = u16::from_be_bytes([data[p], data[p + 1]]);
-        let ext_len = u16::from_be_bytes([data[p + 2], data[p + 3]]) as usize;
-        let body = p + 4;
-        if body + ext_len > end {
-            break;
-        }
-        if ext_type == 0x0000 && ext_len >= 5 {
-            let mut q = body + 2; // skip ServerNameList length
-            while q + 3 <= body + ext_len {
-                let name_type = data[q];
-                let name_len = u16::from_be_bytes([data[q + 1], data[q + 2]]) as usize;
+    if p >= end {
+        return None;
+    }
+    Some(&data[p..end])
+}
+
+/// Read the TLS Server Name Indication out of a ClientHello.
+///
+/// Returns None for anything that is not a parseable ClientHello; a proxy must never break
+/// traffic because of its own parser.
+pub fn parse_sni(data: &[u8]) -> Option<String> {
+    let ext = client_hello_extensions(data)?;
+    let mut p = 0usize;
+    while p + 4 <= ext.len() {
+        let ext_type = u16::from_be_bytes([ext[p], ext[p + 1]]);
+        let ext_len = u16::from_be_bytes([ext[p + 2], ext[p + 3]]) as usize;
+        let body = &ext[p + 4..(p + 4 + ext_len).min(ext.len())];
+        if ext_type == 0x0000 && body.len() >= 5 {
+            let mut q = 2; // skip ServerNameList length
+            while q + 3 <= body.len() {
+                let name_type = body[q];
+                let name_len = u16::from_be_bytes([body[q + 1], body[q + 2]]) as usize;
                 q += 3;
-                if q + name_len > body + ext_len {
+                if q + name_len > body.len() {
                     break;
                 }
                 if name_type == 0 {
-                    let name = String::from_utf8_lossy(&data[q..q + name_len]).into_owned();
+                    let name = String::from_utf8_lossy(&body[q..q + name_len]).into_owned();
                     if !name.is_empty() {
                         return Some(name);
                     }
@@ -164,9 +177,69 @@ pub fn parse_sni(data: &[u8]) -> Option<String> {
                 q += name_len;
             }
         }
-        p = body + ext_len;
+        p = p + 4 + ext_len;
     }
     None
+}
+
+/// Protocol names the client offered in ALPN (extension `0x0010`), e.g. `["h2", "http/1.1"]`.
+///
+/// Empty means "no ALPN at all", which is the interesting case: MQTT, custom binary
+/// protocols and most non-HTTP TLS clients do not advertise one.
+pub fn parse_alpn(data: &[u8]) -> Vec<String> {
+    let Some(ext) = client_hello_extensions(data) else {
+        return Vec::new();
+    };
+    let mut p = 0usize;
+    let mut out = Vec::new();
+    while p + 4 <= ext.len() {
+        let ext_type = u16::from_be_bytes([ext[p], ext[p + 1]]);
+        let ext_len = u16::from_be_bytes([ext[p + 2], ext[p + 3]]) as usize;
+        let body = &ext[p + 4..(p + 4 + ext_len).min(ext.len())];
+        if ext_type == 0x0010 && body.len() >= 2 {
+            let mut q = 2; // skip the protocol list length
+            while q < body.len() {
+                let name_len = body[q] as usize;
+                q += 1;
+                if q + name_len > body.len() {
+                    break;
+                }
+                out.push(String::from_utf8_lossy(&body[q..q + name_len]).into_owned());
+                q += name_len;
+            }
+        }
+        p = p + 4 + ext_len;
+    }
+    out
+}
+
+/// Whether this tunnel may be decrypted.
+#[derive(Debug, PartialEq, Eq)]
+enum DecryptDecision {
+    /// The client itself said it speaks HTTP/1.1 — safe to terminate.
+    Http1,
+    /// Anything else must stay encrypted; the reason goes into the request table.
+    Passthrough(&'static str),
+}
+
+/// Gate decryption on the client's own ALPN offer.
+///
+/// This is what makes a catch-all whitelist (`*`) safe: the built-in terminator only speaks
+/// HTTP/1.1, so it may only terminate connections whose client advertised HTTP/1.1. A
+/// client that offered only `h2`, or none at all (MQTT, private protocols), is relayed
+/// byte-for-byte — those would otherwise be cut off, not merely left undecrypted.
+fn decrypt_decision(hello: &[u8]) -> DecryptDecision {
+    if client_hello_extensions(hello).is_none() {
+        return DecryptDecision::Passthrough("非 TLS 握手，未解密");
+    }
+    let alpn = parse_alpn(hello);
+    if alpn.is_empty() {
+        return DecryptDecision::Passthrough("客户端未声明 ALPN，按非 HTTP 透传");
+    }
+    if alpn.iter().any(|proto| proto == "http/1.1") {
+        return DecryptDecision::Http1;
+    }
+    DecryptDecision::Passthrough("仅支持 HTTP/2，内建解密不解 h2，已透传")
 }
 
 /// UDP `connect` performs no I/O; it only asks the OS which local address would be
@@ -526,14 +599,14 @@ fn prepare_client(stream: TcpStream) -> Result<TcpStream, String> {
 /// The error carries how many bytes were already received: zero means a half-open or
 /// idle socket that can be dropped silently, while a partial request deserves an
 /// explicit answer instead of a zero-byte close.
-fn read_head(stream: &mut TcpStream) -> Result<String, (usize, String)> {
+///
+/// Timeouts are the caller's business: a plain socket wants 10s for the head, while a
+/// stream already wrapped in TLS inherits whatever the handshake set.
+fn read_head<S: Read>(stream: &mut S) -> Result<String, (usize, String)> {
     let mut head = Vec::new();
     let mut byte = [0u8; 1];
     let mut matched = 0usize;
     const END: &[u8] = b"\r\n\r\n";
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .ok();
     loop {
         match stream.read(&mut byte) {
             Ok(0) => return Err((head.len(), "连接在请求头结束前关闭".to_string())),
@@ -582,7 +655,7 @@ fn make_request(offset_secs: i32, started: f64) -> NetworkRequest {
 const MAX_HEAD: usize = 64 * 1024;
 const MAX_REQUEST_BODY: usize = 4 * 1024 * 1024;
 
-fn read_proxy_line(stream: &mut TcpStream, max: usize) -> Result<Vec<u8>, String> {
+fn read_proxy_line<S: Read>(stream: &mut S, max: usize) -> Result<Vec<u8>, String> {
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
     loop {
@@ -613,7 +686,7 @@ fn parse_chunk_size(line: &[u8]) -> Result<usize, String> {
 /// Read a chunked request body verbatim, including chunk framing and trailers. Keeping
 /// the bytes framed lets the upstream parse exactly what the client sent; the alternative
 /// (forwarding the header but not the body) leaves the upstream waiting forever.
-fn read_chunked_request(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
+fn read_chunked_request<S: Read>(stream: &mut S) -> Result<Vec<u8>, String> {
     let mut raw = Vec::new();
     loop {
         if raw.len() > MAX_REQUEST_BODY {
@@ -648,7 +721,7 @@ fn read_chunked_request(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
     }
 }
 
-fn read_response_head(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
+fn read_response_head<S: Read>(stream: &mut S) -> Result<Vec<u8>, String> {
     let mut head = Vec::new();
     let mut byte = [0u8; 1];
     loop {
@@ -695,9 +768,9 @@ impl BodyCapture {
     }
 }
 
-fn relay_exact(
-    upstream: &mut TcpStream,
-    client: &mut TcpStream,
+fn relay_exact<R: Read, W: Write>(
+    upstream: &mut R,
+    client: &mut W,
     mut remaining: usize,
     captured: &mut BodyCapture,
     total: &mut u64,
@@ -718,9 +791,9 @@ fn relay_exact(
     Ok(())
 }
 
-fn relay_chunked(
-    upstream: &mut TcpStream,
-    client: &mut TcpStream,
+fn relay_chunked<R: Read, W: Write>(
+    upstream: &mut R,
+    client: &mut W,
     captured: &mut BodyCapture,
     total: &mut u64,
 ) -> Result<(), String> {
@@ -771,9 +844,9 @@ fn relay_chunked(
     }
 }
 
-fn relay_until_eof(
-    upstream: &mut TcpStream,
-    client: &mut TcpStream,
+fn relay_until_eof<R: Read, W: Write>(
+    upstream: &mut R,
+    client: &mut W,
     captured: &mut BodyCapture,
     total: &mut u64,
 ) -> Result<(), String> {
@@ -796,7 +869,7 @@ fn relay_until_eof(
 /// A proxy that cannot get an upstream response must say so. Closing the client socket
 /// with zero bytes makes OkHttp report `unexpected end of stream`, which looks like a
 /// client bug and hides the real upstream failure.
-fn write_gateway_error(client: &mut TcpStream, reason: &str) {
+fn write_gateway_error<W: Write>(client: &mut W, reason: &str) {
     write_error_response(
         client,
         "502 Bad Gateway",
@@ -806,7 +879,7 @@ fn write_gateway_error(client: &mut TcpStream, reason: &str) {
 
 /// Malformed request / unreadable request body: still answer, so the device sees the
 /// proxy's reason instead of a bare EOF.
-fn write_bad_request(client: &mut TcpStream, reason: &str) {
+fn write_bad_request<W: Write>(client: &mut W, reason: &str) {
     write_error_response(
         client,
         "400 Bad Request",
@@ -814,7 +887,7 @@ fn write_bad_request(client: &mut TcpStream, reason: &str) {
     );
 }
 
-fn write_error_response(client: &mut TcpStream, status: &str, message: &str) {
+fn write_error_response<W: Write>(client: &mut W, status: &str, message: &str) {
     let head = format!(
         "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         message.len()
@@ -824,18 +897,42 @@ fn write_error_response(client: &mut TcpStream, status: &str, message: &str) {
     let _ = client.flush();
 }
 
-/// Plain HTTP: parse, forward unchanged in origin-form, return the real response to the
-/// client, and record both directions. The upstream request asks for `Connection: close`,
-/// but the response is framed by its own headers (`Content-Length` / chunked / EOF) instead
-/// of waiting for the socket to close: a server is allowed to keep the connection alive
-/// regardless of what we asked, and blocking on EOF turns that into a 20s stall.
-fn handle_http(
-    mut client: TcpStream,
+/// Where one HTTP exchange leaves a connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Exchange {
+    /// The client may send another request on this connection.
+    KeepAlive,
+    /// Framing (EOF/chunked-close) or an explicit `Connection: close` ends it here.
+    Close,
+}
+
+/// Serves exactly one request/response pair over any byte stream pair.
+///
+/// The streams are generic on purpose: plain sockets and TLS-terminated sockets share this
+/// function, so a decrypted request is recorded by the same code that records cleartext HTTP.
+/// `open_upstream` is a closure because the two callers differ — plain HTTP dials TCP, the
+/// MITM path wraps its own TLS client — and because each exchange gets a fresh upstream
+/// connection (see `mitm_tunnel` for why connection reuse is not worth the state machine).
+///
+/// The upstream request asks for `Connection: close`, but the response is framed by its own
+/// headers (`Content-Length` / chunked / EOF) instead of waiting for the socket to close: a
+/// server is allowed to keep the connection alive regardless of what we asked, and blocking
+/// on EOF turns that into a 20s stall.
+fn serve_http<C, U, F>(
+    client: &mut C,
+    open_upstream: F,
     request_line: &str,
     head_lines: &[&str],
     shared: &Arc<Mutex<ProxyBuffer>>,
     offset_secs: i32,
-) -> Result<(), String> {
+    scheme_hint: &str,
+    keep_alive: bool,
+) -> Result<Exchange, String>
+where
+    C: Read + Write,
+    U: Read + Write,
+    F: Fn(&str, u16) -> Result<U, String>,
+{
     let started = now_millis();
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
@@ -856,10 +953,10 @@ fn handle_http(
             .map_err(|e| format!("回复 100 Continue 失败: {e}"))?;
     }
     let body = if chunked_request {
-        match read_chunked_request(&mut client) {
+        match read_chunked_request(client) {
             Ok(body) => body,
             Err(e) => {
-                write_bad_request(&mut client, &e);
+                write_bad_request(client, &e);
                 return Err(e);
             }
         }
@@ -868,7 +965,7 @@ fn handle_http(
         if content_length > 0 {
             if let Err(e) = client.read_exact(&mut body) {
                 let reason = format!("读取请求体失败: {e}");
-                write_bad_request(&mut client, &reason);
+                write_bad_request(client, &reason);
                 return Err(reason);
             }
         }
@@ -879,28 +976,32 @@ fn handle_http(
         let (s, h, p) = split_url(&target);
         (s, h, p)
     } else {
-        ("http".to_string(), header_value(&headers, "host"), target.clone())
+        // Origin-form (after TLS termination) has no scheme; the caller knows which one it
+        // terminated, and the `Host` header carries the authority.
+        (
+            scheme_hint.to_string(),
+            header_value(&headers, "host"),
+            target.clone(),
+        )
     };
+    let default_port = if scheme == "https" { 443 } else { 80 };
     let (host, port) = match host_port.rsplit_once(':') {
-        Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(80)),
-        None => (host_port.clone(), 80),
+        Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(default_port)),
+        None => (host_port.clone(), default_port),
     };
     if host.is_empty() {
         let reason = "请求缺少 Host".to_string();
-        write_bad_request(&mut client, &reason);
+        write_bad_request(client, &reason);
         return Err(reason);
     }
 
-    let mut upstream = match TcpStream::connect((host.as_str(), port)) {
+    let mut upstream = match open_upstream(&host, port) {
         Ok(stream) => stream,
-        Err(e) => {
-            let reason = format!("连接 {host}:{port} 失败: {e}");
-            write_gateway_error(&mut client, &reason);
+        Err(reason) => {
+            write_gateway_error(client, &reason);
             return Err(reason);
         }
     };
-    upstream.set_read_timeout(Some(Duration::from_secs(20))).ok();
-    upstream.set_write_timeout(Some(Duration::from_secs(10))).ok();
 
     let mut forward = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
     for h in &headers {
@@ -924,14 +1025,14 @@ fn handle_http(
         .and_then(|_| upstream.write_all(&body))
     {
         let reason = format!("转发请求失败: {e}");
-        write_gateway_error(&mut client, &reason);
+        write_gateway_error(client, &reason);
         return Err(reason);
     }
 
     let response_head = match read_response_head(&mut upstream) {
         Ok(head) => head,
         Err(e) => {
-            write_gateway_error(&mut client, &e);
+            write_gateway_error(client, &e);
             return Err(e);
         }
     };
@@ -940,7 +1041,7 @@ fn handle_http(
     let status_line = lines.next().unwrap_or("");
     if !status_line.starts_with("HTTP/") {
         let reason = format!("上游返回了非法状态行: {status_line}");
-        write_gateway_error(&mut client, &reason);
+        write_gateway_error(client, &reason);
         return Err(reason);
     }
     let status_parts: Vec<&str> = status_line.splitn(3, ' ').collect();
@@ -960,9 +1061,9 @@ fn handle_http(
         || status == 304
         || (100..200).contains(&status);
 
-    // Rebuild the response head: the body is framed below, and the downstream socket is
-    // closed after this exchange, so the client must be told `Connection: close` even if
-    // the upstream kept its own connection alive.
+    // Rebuild the response head: the body is framed below. `Connection` is decided by the
+    // caller — plain HTTP always closes after one exchange, while a TLS-terminated stream can
+    // keep the client connected and serve the next request on the same handshake.
     let mut out = Vec::new();
     out.extend_from_slice(status_line.as_bytes());
     out.extend_from_slice(b"\r\n");
@@ -973,7 +1074,11 @@ fn handle_http(
         }
         out.extend_from_slice(format!("{}: {}\r\n", h.name, h.value).as_bytes());
     }
-    out.extend_from_slice(b"Connection: close\r\n\r\n");
+    if keep_alive {
+        out.extend_from_slice(b"\r\n");
+    } else {
+        out.extend_from_slice(b"Connection: close\r\n\r\n");
+    }
     if let Err(e) = client.write_all(&out) {
         let reason = format!("回写客户端失败: {e}");
         proxy_log(offset_secs, &format!("{request_line}: {reason}"));
@@ -988,17 +1093,41 @@ fn handle_http(
     let mut total = 0u64;
     if !no_body {
         if chunked_response {
-            relay_chunked(&mut upstream, &mut client, &mut captured, &mut total)?;
+            relay_chunked(&mut upstream, client, &mut captured, &mut total)?;
         } else if let Some(length) = response_length {
-            relay_exact(&mut upstream, &mut client, length, &mut captured, &mut total)?;
+            relay_exact(&mut upstream, client, length, &mut captured, &mut total)?;
         } else {
-            relay_until_eof(&mut upstream, &mut client, &mut captured, &mut total)?;
+            relay_until_eof(&mut upstream, client, &mut captured, &mut total)?;
         }
     }
     let _ = client.flush();
+
+    // Can the client send another request on this stream? HTTP/1.1 defaults to keep-alive,
+    // but EOF-framed bodies and `101` upgrades cannot be followed by another request here:
+    // an upgrade would need duplex relaying of decrypted bytes (two directions on one TLS
+    // stream), which this single-threaded exchange cannot do. Such connections close.
+    let client_close = header_value(&headers, "connection")
+        .to_ascii_lowercase()
+        .contains("close");
+    let eof_framed = !no_body && !chunked_response && response_length.is_none();
+    let upgraded = status == 101;
+    let next = if upgraded || !keep_alive || client_close || eof_framed {
+        if upgraded {
+            proxy_log(
+                offset_secs,
+                &format!("{request_line}: 101 协议升级，内建 MITM 不解密升级后的帧，连接关闭"),
+            );
+        }
+        Exchange::Close
+    } else {
+        Exchange::KeepAlive
+    };
     proxy_log(
         offset_secs,
-        &format!("{request_line}: 响应体 {total} 字节，关闭连接"),
+        &format!(
+            "{request_line}: 响应体 {total} 字节，{}",
+            if next == Exchange::Close { "关闭连接" } else { "保持连接" }
+        ),
     );
 
     let url = if target.starts_with("http") {
@@ -1007,6 +1136,11 @@ fn handle_http(
         format!("http://{host_port}{path}")
     };
     let mut request = make_request(offset_secs, started);
+    // A decrypted exchange is MITM traffic, not cleartext native traffic: the table's 来源
+    // column is what tells a reader which path produced the row.
+    if scheme_hint == "https" {
+        request.source = "mitm".to_string();
+    }
     request.method = method;
     request.url = url;
     request.host = host;
@@ -1034,7 +1168,38 @@ fn handle_http(
     request.duration_ms = ((now_millis() - started).max(0.0) * 1000.0) as u32;
     redact(&mut request);
     push_request(shared, request);
-    Ok(())
+    Ok(next)
+}
+
+/// Plain HTTP: one exchange per connection, then close (the device reconnects).
+fn handle_http(
+    mut client: TcpStream,
+    request_line: &str,
+    head_lines: &[&str],
+    shared: &Arc<Mutex<ProxyBuffer>>,
+    offset_secs: i32,
+) -> Result<(), String> {
+    serve_http(
+        &mut client,
+        |host, port| {
+            let stream = TcpStream::connect((host, port))
+                .map_err(|e| format!("连接 {host}:{port} 失败: {e}"))?;
+            stream
+                .set_read_timeout(Some(Duration::from_secs(20)))
+                .ok();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(10)))
+                .ok();
+            Ok(stream)
+        },
+        request_line,
+        head_lines,
+        shared,
+        offset_secs,
+        "http",
+        false,
+    )
+    .map(|_| ())
 }
 
 fn relay(
@@ -1087,6 +1252,7 @@ fn handle_connect(
     shared: &Arc<Mutex<ProxyBuffer>>,
     stop: Arc<AtomicBool>,
     offset_secs: i32,
+    decrypt: Option<Arc<Decrypt>>,
 ) -> Result<(), String> {
     let started = now_millis();
     let target = request_line.split_whitespace().nth(1).unwrap_or("");
@@ -1097,15 +1263,67 @@ fn handle_connect(
     if host.is_empty() {
         return Err("CONNECT 缺少目标主机".to_string());
     }
+    // Two routes out of this function: whitelisted hosts get probed first (their ALPN
+    // decides terminate vs relay), everything else keeps the byte-for-byte relay below.
+    if let Some(decrypt) = decrypt.as_ref() {
+        if tls::decrypt_for(&host, &decrypt.hosts) {
+            return mitm_or_relay(
+                client,
+                &host,
+                port,
+                request_line,
+                head_lines,
+                shared,
+                stop,
+                offset_secs,
+                decrypt,
+            );
+        }
+    }
     let upstream = TcpStream::connect((host.as_str(), port))
         .map_err(|e| format!("连接 {host}:{port} 失败: {e}"))?;
     client
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .map_err(|e| format!("回复 CONNECT 失败: {e}"))?;
+    relay_tunnel(
+        client,
+        upstream,
+        &host,
+        head_lines,
+        started,
+        shared,
+        &stop,
+        offset_secs,
+        None,
+        None,
+    )
+}
 
+/// Relay a tunnel byte-for-byte and record it as one CONNECT row.
+///
+/// `sni_hint` short-circuits SNI sniffing when the ClientHello was already read (the
+/// passthrough path after an ALPN probe); `note` explains *why* a whitelisted tunnel was not
+/// decrypted, so the table never looks like the feature silently did nothing.
+#[allow(clippy::too_many_arguments)]
+fn relay_tunnel(
+    client: TcpStream,
+    upstream: TcpStream,
+    host: &str,
+    head_lines: &[&str],
+    started: f64,
+    shared: &Arc<Mutex<ProxyBuffer>>,
+    stop: &Arc<AtomicBool>,
+    offset_secs: i32,
+    sni_hint: Option<String>,
+    note: Option<&str>,
+) -> Result<(), String> {
     let up_bytes = Arc::new(AtomicU64::new(0));
     let down_bytes = Arc::new(AtomicU64::new(0));
-    let sni_slot = Arc::new(Mutex::new(None::<String>));
+    let sni_slot = Arc::new(Mutex::new(sni_hint));
+    let watch_sni = match sni_slot.lock() {
+        Ok(value) if value.is_none() => Some(Arc::clone(&sni_slot)),
+        _ => None,
+    };
     let client_read = client.try_clone().map_err(|e| e.to_string())?;
     let upstream_write = upstream.try_clone().map_err(|e| e.to_string())?;
     let upstream_read = upstream.try_clone().map_err(|e| e.to_string())?;
@@ -1113,8 +1331,7 @@ fn handle_connect(
     let a = std::thread::spawn({
         let up = up_bytes.clone();
         let stop = stop.clone();
-        let sni = sni_slot.clone();
-        move || relay(client_read, upstream_write, up, stop, Some(sni))
+        move || relay(client_read, upstream_write, up, stop, watch_sni)
     });
     let b = std::thread::spawn({
         let down = down_bytes.clone();
@@ -1128,13 +1345,13 @@ fn handle_connect(
     let mut request = make_request(offset_secs, started);
     request.method = "CONNECT".to_string();
     request.url = format!("https://{host}/");
-    request.host = host.clone();
+    request.host = host.to_string();
     request.path = "/".to_string();
     request.scheme = "https".to_string();
-    request.status_text = if sni.is_empty() {
-        "HTTPS 隧道（未解密）".to_string()
-    } else {
-        format!("HTTPS 隧道 · SNI {sni}")
+    request.status_text = match (note, sni.is_empty()) {
+        (Some(note), _) => format!("HTTPS 隧道 · {note}"),
+        (None, true) => "HTTPS 隧道（未解密）".to_string(),
+        (None, false) => format!("HTTPS 隧道 · SNI {sni}"),
     };
     request.mime_type = "application/octet-stream".to_string();
     request.duration_ms = ((now_millis() - started).max(0.0) * 1000.0) as u32;
@@ -1146,14 +1363,379 @@ fn handle_connect(
     Ok(())
 }
 
+/// Upper bound for one TLS record we are willing to buffer while sniffing the ClientHello.
+const MAX_TLS_RECORD: usize = 18 * 1024;
+
+/// Peek `buf.len()` bytes without consuming them.
+///
+/// A single `peek` may return less than asked for (TCP segments arrive separately), and it
+/// never removes what it returned — so looping accumulates until the window is full or the
+/// socket times out.
+fn peek_exact(sock: &TcpStream, buf: &mut [u8]) -> Result<(), String> {
+    let mut have = 0usize;
+    while have < buf.len() {
+        match sock.peek(&mut buf[have..]) {
+            Ok(0) => return Err("客户端在握手前关闭了连接".to_string()),
+            Ok(n) => have += n,
+            Err(e) => return Err(format!("读取 ClientHello 失败: {e}")),
+        }
+        if have < buf.len() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    Ok(())
+}
+
+/// What the first bytes of a tunnel turned out to be.
+enum Sniffed {
+    /// A complete ClientHello, consumed from the socket and ready to replay into rustls.
+    Hello(Vec<u8>),
+    /// Not TLS, or not a record we are willing to buffer — **nothing was consumed**, so the
+    /// tunnel can still be relayed byte-for-byte.
+    NotTls(&'static str),
+}
+
+/// Look at the first TLS record without committing to it.
+///
+/// Peeking instead of reading is what keeps a mis-typed whitelist harmless: if the tunnel is
+/// not TLS at all, zero bytes have left the socket and a plain relay picks up exactly where
+/// the client left off.
+fn sniff_hello(sock: &mut TcpStream) -> Result<Sniffed, String> {
+    let mut head = [0u8; 5];
+    peek_exact(sock, &mut head)?;
+    if head[0] != 0x16 || head[1] != 0x03 {
+        return Ok(Sniffed::NotTls("非 TLS 流量，已透传"));
+    }
+    let len = u16::from_be_bytes([head[3], head[4]]) as usize;
+    if len == 0 || len + 5 > MAX_TLS_RECORD {
+        return Ok(Sniffed::NotTls("TLS 记录长度超出预期，已透传"));
+    }
+    let mut hello = vec![0u8; len + 5];
+    hello[..5].copy_from_slice(&head);
+    peek_exact(sock, &mut hello[5..])?;
+    // Everything is known to be in the buffer, so this cannot block.
+    sock.read_exact(&mut hello)
+        .map_err(|e| format!("读取 ClientHello 失败: {e}"))?;
+    Ok(Sniffed::Hello(hello))
+}
+
+/// A socket whose first bytes were already consumed while sniffing the ClientHello.
+///
+/// rustls must see those bytes again (they are the handshake), so they are replayed from
+/// memory before the socket is read.
+struct Prefixed<T> {
+    head: Vec<u8>,
+    pos: usize,
+    inner: T,
+}
+
+impl<T> Prefixed<T> {
+    fn new(head: Vec<u8>, inner: T) -> Self {
+        Self {
+            head,
+            pos: 0,
+            inner,
+        }
+    }
+}
+
+impl<T: Read> Read for Prefixed<T> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos < self.head.len() {
+            let take = (self.head.len() - self.pos).min(buf.len());
+            buf[..take].copy_from_slice(&self.head[self.pos..self.pos + take]);
+            self.pos += take;
+            return Ok(take);
+        }
+        self.inner.read(buf)
+    }
+}
+
+impl<T: Write> Write for Prefixed<T> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl Prefixed<TcpStream> {
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.inner.set_read_timeout(timeout)
+    }
+}
+
+/// A whitelisted CONNECT: acknowledge it, sniff the ClientHello, then either terminate TLS
+/// or hand the already-read record back to a plain relay.
+fn mitm_or_relay(
+    mut client: TcpStream,
+    host: &str,
+    port: u16,
+    request_line: &str,
+    head_lines: &[&str],
+    shared: &Arc<Mutex<ProxyBuffer>>,
+    stop: Arc<AtomicBool>,
+    offset_secs: i32,
+    decrypt: &Arc<Decrypt>,
+) -> Result<(), String> {
+    let started = now_millis();
+    // 200 first: the client is blocked waiting for the tunnel before it sends its ClientHello.
+    client
+        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        .map_err(|e| format!("回复 CONNECT 失败: {e}"))?;
+    // The relay's 500ms read timeout would cut the handshake short.
+    client.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).ok();
+    client.set_write_timeout(Some(Duration::from_secs(10))).ok();
+
+    // Either a decidable ClientHello, or a reason to stay encrypted. A client that offered
+    // HTTP/1.1 is terminated here; everything else is relayed with the reason on the row.
+    let (hello, note) = match sniff_hello(&mut client) {
+        Ok(Sniffed::Hello(hello)) => match decrypt_decision(&hello) {
+            DecryptDecision::Http1 => {
+                return mitm_tunnel(
+                    client,
+                    &hello,
+                    host,
+                    request_line,
+                    head_lines,
+                    shared,
+                    stop,
+                    offset_secs,
+                    decrypt,
+                )
+            }
+            DecryptDecision::Passthrough(reason) => (Some(hello), reason),
+        },
+        Ok(Sniffed::NotTls(reason)) => (None, reason),
+        Err(reason) => {
+            push_connect_failure(shared, offset_secs, started, host, head_lines, &reason);
+            proxy_log(offset_secs, &format!("{request_line}: {reason}"));
+            return Ok(());
+        }
+    };
+
+    // A client that already got its 200 cannot be told about a dial failure: the most useful
+    // thing left is the row explaining why the tunnel went quiet.
+    let mut upstream = match TcpStream::connect((host, port)) {
+        Ok(sock) => sock,
+        Err(e) => {
+            let reason = format!("连接 {host}:{port} 失败: {e}");
+            push_connect_failure(shared, offset_secs, started, host, head_lines, &reason);
+            proxy_log(offset_secs, &format!("{request_line}: {reason}"));
+            return Ok(());
+        }
+    };
+    upstream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .ok();
+    upstream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .ok();
+    // Whatever was sniffed never reached the upstream: send it before relaying.
+    if let Some(bytes) = hello.as_ref() {
+        upstream
+            .write_all(bytes)
+            .map_err(|e| format!("转发 ClientHello 失败: {e}"))?;
+    }
+    let sni = hello.as_ref().and_then(|bytes| parse_sni(bytes));
+    proxy_log(offset_secs, &format!("{request_line}: {note}"));
+    relay_tunnel(
+        client,
+        upstream,
+        host,
+        head_lines,
+        started,
+        shared,
+        &stop,
+        offset_secs,
+        sni,
+        Some(note),
+    )
+}
+
+/// Turn the client's own refusal alert into the fix it implies.
+///
+/// "握手失败" alone leaves the reader guessing between three very different problems: the CA is
+/// not installed, the app refuses user CAs by policy, or the certificate itself is wrong. The
+/// alert the client sent already distinguishes them, so it is worth translating once here
+/// instead of making every reader know TLS alert codes.
+fn tls_refusal_hint(error: &str) -> &'static str {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("certificateunknown") || lower.contains("unknownca") {
+        "设备不信任这张证书：CA 未装，或该 App 只信系统 CA（Android 7+ 默认不把用户 CA 当信任锚）"
+    } else if lower.contains("badcertificate") {
+        "客户端判定证书无效：域名与 SNI 不匹配或证书链损坏"
+    } else if lower.contains("certificateexpired") {
+        "证书已过期：检查设备时间是否准确"
+    } else if lower.contains("unsupportedcertificate") {
+        "客户端不支持该证书的类型或签名算法"
+    } else if lower.contains("handshakefailure") || lower.contains("accessdenied") {
+        "客户端直接终止握手：常见于证书固定（CertificatePinner）"
+    } else if lower.contains("decrypt") || lower.contains("decode") {
+        "客户端发来的握手数据无法解析：可能不是标准 TLS"
+    } else {
+        "握手被客户端终止，未说明原因"
+    }
+}
+
+/// A CONNECT the user whitelisted: terminate TLS instead of relaying bytes.
+///
+/// Failure policy: a handshake the device refuses (CA not installed, `CertificatePinner`)
+/// becomes one CONNECT row carrying the reason — "the phone said no" is the answer to "why is
+/// the table empty". Failures *inside* the tunnel are recorded per request with the real
+/// method and URL, because that is the row a reader will look for.
+fn mitm_tunnel(
+    client: TcpStream,
+    hello: &[u8],
+    host: &str,
+    request_line: &str,
+    head_lines: &[&str],
+    shared: &Arc<Mutex<ProxyBuffer>>,
+    stop: Arc<AtomicBool>,
+    offset_secs: i32,
+    decrypt: &Arc<Decrypt>,
+) -> Result<(), String> {
+    let started = now_millis();
+    // A client that dials an IP sends no SNI; sign for the CONNECT host in that case.
+    let server_config = decrypt.ca.server_config_for(Some(host));
+    // The ClientHello was already pulled off the socket for the ALPN check; replay it into
+    // rustls before anything else, or the handshake starts mid-record and fails.
+    let mut stream = tls::accept(Prefixed::new(hello.to_vec(), client), &server_config)?;
+    {
+        // Drive the handshake now so a refusal is reported here, not as an empty table later.
+        let rustls::StreamOwned { conn, sock } = &mut stream;
+        if let Err(e) = conn.complete_io(sock) {
+            let text = e.to_string();
+            let reason = format!("TLS 握手失败: {text}（{}）", tls_refusal_hint(&text));
+            push_connect_failure(shared, offset_secs, started, host, head_lines, &reason);
+            proxy_log(offset_secs, &format!("{request_line}: {reason}"));
+            return Ok(());
+        }
+    }
+    stream.sock.set_read_timeout(Some(IDLE_TIMEOUT)).ok();
+
+    let client_config = tls::client_config();
+    let mut head = match read_head(&mut stream) {
+        Ok(head) => head,
+        Err((0, reason)) => {
+            proxy_log(offset_secs, &format!("{request_line}: 握手后未收到请求: {reason}"));
+            return Ok(());
+        }
+        Err((read, reason)) => {
+            let reason = format!("读取请求头失败（已读 {read} 字节）: {reason}");
+            push_connect_failure(shared, offset_secs, started, host, head_lines, &reason);
+            return Ok(());
+        }
+    };
+
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            break
+        }
+        let mut lines = head.split("\r\n");
+        let line = lines.next().unwrap_or("").to_string();
+        let rest: Vec<&str> = lines.filter(|l| !l.is_empty()).collect();
+        if line.is_empty() {
+            break
+        }
+        match serve_http(
+            &mut stream,
+            |h, p| tls::connect(h, p, &client_config),
+            &line,
+            &rest,
+            shared,
+            offset_secs,
+            "https",
+            true,
+        ) {
+            Ok(Exchange::KeepAlive) => {}
+            Ok(Exchange::Close) => break,
+            Err(reason) => {
+                push_request_failure(shared, offset_secs, host, &line, &reason);
+                crate::error_log::flow_echo("proxy.request", "内建 TLS 请求失败", &reason);
+                return Ok(());
+            }
+        }
+        match read_head(&mut stream) {
+            Ok(next) => head = next,
+            // Zero bytes here is the ordinary end of a keep-alive connection.
+            Err((0, _)) => break,
+            Err((read, reason)) => {
+                proxy_log(
+                    offset_secs,
+                    &format!("{line}: 后续请求头读取失败（已读 {read} 字节）: {reason}"),
+                );
+                break
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One row for "the CONNECT never became a tunnel".
+fn push_connect_failure(
+    shared: &Arc<Mutex<ProxyBuffer>>,
+    offset_secs: i32,
+    started: f64,
+    host: &str,
+    head_lines: &[&str],
+    reason: &str,
+) {
+    let mut request = make_request(offset_secs, started);
+    request.source = "mitm".to_string();
+    request.method = "CONNECT".to_string();
+    request.url = format!("https://{host}/");
+    request.host = host.to_string();
+    request.path = "/".to_string();
+    request.scheme = "https".to_string();
+    request.status_text = "HTTPS 隧道 · 内建 MITM 握手失败".to_string();
+    request.mime_type = "application/octet-stream".to_string();
+    request.duration_ms = ((now_millis() - started).max(0.0) * 1000.0) as u32;
+    request.request_headers = header_pairs(head_lines);
+    request.error = reason.to_string();
+    redact(&mut request);
+    push_request(shared, request);
+}
+
+/// One row for a decrypted request whose upstream leg failed.
+fn push_request_failure(
+    shared: &Arc<Mutex<ProxyBuffer>>,
+    offset_secs: i32,
+    host: &str,
+    request_line: &str,
+    reason: &str,
+) {
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let path = parts.next().unwrap_or("/").to_string();
+    let mut request = make_request(offset_secs, now_millis());
+    request.source = "mitm".to_string();
+    request.method = method;
+    request.url = format!("https://{host}{path}");
+    request.host = host.to_string();
+    request.path = path;
+    request.scheme = "https".to_string();
+    request.error = reason.to_string();
+    redact(&mut request);
+    push_request(shared, request);
+}
+
 fn handle_connection(
     mut client: TcpStream,
     source: &str,
     shared: Arc<Mutex<ProxyBuffer>>,
     stop: Arc<AtomicBool>,
     offset_secs: i32,
+    decrypt: Option<Arc<Decrypt>>,
 ) {
     proxy_log(offset_secs, &format!("{source}: 连接建立"));
+    // `read_head` no longer owns the timeout policy: the plain socket needs a 10s budget for
+    // the request head, while a TLS-terminated stream keeps whatever its handshake set.
+    client
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .ok();
     let head = match read_head(&mut client) {
         Ok(head) => head,
         // Nothing arrived at all: a health check, or an idle pooled socket being closed.
@@ -1192,7 +1774,15 @@ fn handle_connection(
     }
     proxy_log(offset_secs, &format!("{source}: {request_line}"));
     let result = if request_line.starts_with("CONNECT ") {
-        handle_connect(client, &request_line, &rest, &shared, stop, offset_secs)
+        handle_connect(
+            client,
+            &request_line,
+            &rest,
+            &shared,
+            stop,
+            offset_secs,
+            decrypt,
+        )
     } else {
         handle_http(client, &request_line, &rest, &shared, offset_secs)
     };
@@ -1271,6 +1861,24 @@ pub(crate) struct Route {
     offset_secs: i32,
     shared: Arc<Mutex<ProxyBuffer>>,
     stop: Arc<AtomicBool>,
+    /// `None` = metadata only, which is the default and the only honest answer on a device
+    /// that does not trust our CA.
+    decrypt: Option<Arc<Decrypt>>,
+}
+
+/// Which domains this capture is allowed to terminate TLS for.
+///
+/// The whitelist is per capture, not global: decryption is a deliberate act on specific
+/// hosts, never "everything this phone does". An empty list therefore means metadata only.
+pub(crate) struct Decrypt {
+    hosts: Vec<String>,
+    ca: Arc<tls::CertAuthority>,
+}
+
+impl Decrypt {
+    pub(crate) fn new(hosts: Vec<String>, ca: Arc<tls::CertAuthority>) -> Arc<Self> {
+        Arc::new(Self { hosts, ca })
+    }
 }
 
 /// Pick the device a connection belongs to.
@@ -1552,7 +2160,7 @@ fn run_listener(
         match listener.accept() {
             Ok((stream, peer)) => {
                 let source = peer.ip();
-                let (shared, route_stop, offset_secs, serial) = {
+                let (shared, route_stop, offset_secs, serial, decrypt) = {
                     let table = routes.lock().unwrap_or_else(|p| p.into_inner());
                     let offset = table.first().map(|r| r.offset_secs).unwrap_or(0);
                     let hit = route_for(&table, source).map(|route| {
@@ -1561,6 +2169,7 @@ fn run_listener(
                             Arc::clone(&route.stop),
                             route.offset_secs,
                             route.serial.clone(),
+                            route.decrypt.clone(),
                         )
                     });
                     drop(table);
@@ -1568,7 +2177,7 @@ fn run_listener(
                         Some(d) => d,
                         None => {
                             let (shared, flag) = unnamed_source(&unnamed, source);
-                            (shared, flag, offset, format!("proxy/{source}"))
+                            (shared, flag, offset, format!("proxy/{source}"), None)
                         }
                     }
                 };
@@ -1581,7 +2190,14 @@ fn run_listener(
                 };
                 proxy_log(offset_secs, &format!("路由 {source} → {serial}"));
                 std::thread::spawn(move || {
-                    handle_connection(stream, &source.to_string(), shared, route_stop, offset_secs)
+                    handle_connection(
+                        stream,
+                        &source.to_string(),
+                        shared,
+                        route_stop,
+                        offset_secs,
+                        decrypt,
+                    )
                 });
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -1651,6 +2267,7 @@ impl ProxyCapture {
         serial: &str,
         offset_secs: i32,
         session_id: String,
+        decrypt: Option<Arc<Decrypt>>,
     ) -> Result<Self, String> {
         // Routing is by source address, but an address we cannot read is not fatal: the
         // route starts unbound and that device's traffic is served as an unnamed source
@@ -1680,6 +2297,7 @@ impl ProxyCapture {
             offset_secs,
             shared: Arc::clone(&shared),
             stop: Arc::clone(&stop),
+            decrypt,
         };
         if let Err(e) = runtime
             .lock()
@@ -1884,6 +2502,7 @@ mod tests {
             offset_secs: 0,
             shared: Arc::new(Mutex::new(ProxyBuffer::default())),
             stop: Arc::new(AtomicBool::new(false)),
+            decrypt: None,
         }
     }
 
@@ -1900,13 +2519,7 @@ mod tests {
     /// 与「设备页只显示自己的请求」直接冲突，已按 PRD 决策移除。
     #[test]
     fn routing_is_strict_so_a_stranger_never_lands_in_a_device_table() {
-        let device = Route {
-            serial: "07724S000011".to_string(),
-            ip: Some(Ipv4Addr::new(192, 168, 1, 20)),
-            offset_secs: 0,
-            shared: Arc::new(Mutex::new(ProxyBuffer::default())),
-            stop: Arc::new(AtomicBool::new(false)),
-        };
+        let device = route("07724S000011", [192, 168, 1, 20]);
         // 一台设备在场：只有它自己的地址命中，陌生地址不被认领。
         let only_device = vec![device];
         assert_eq!(
@@ -2054,7 +2667,7 @@ mod tests {
     fn a_device_capture_is_refused_until_the_proxy_is_started() {
         let runtime = Arc::new(Mutex::new(ProxyRuntime::new()));
         let adb_path = adb::locate().unwrap_or_else(|| std::path::PathBuf::from("/nonexistent/adb"));
-        let err = ProxyCapture::start(&runtime, &adb_path, "NO_SUCH_DEVICE", 0, "test".into())
+        let err = ProxyCapture::start(&runtime, &adb_path, "NO_SUCH_DEVICE", 0, "test".into(), None)
             .err()
             .expect("代理未开启时必须拒绝");
         assert!(
@@ -2191,23 +2804,44 @@ mod tests {
 
     /// A minimal TLS ClientHello carrying `api.example.com` as SNI.
     fn client_hello(host: &str) -> Vec<u8> {
+        client_hello_with(host, &[])
+    }
+
+    /// Same, plus an ALPN extension listing `alpns` (empty means "no ALPN extension").
+    fn client_hello_with(host: &str, alpns: &[&str]) -> Vec<u8> {
+        let mut exts: Vec<u8> = Vec::new();
+        // SNI: type 0x0000, body = ServerNameList { len, [ type, len, name ] }
         let mut name = vec![0u8, 0, 0];
         name[1..3].copy_from_slice(&(host.len() as u16).to_be_bytes());
         name.extend_from_slice(host.as_bytes());
         let mut list = vec![0u8, 0];
         list[0..2].copy_from_slice(&(name.len() as u16).to_be_bytes());
         list.extend_from_slice(&name);
-        let mut ext = vec![0u8, 0, 0, 0];
-        ext[2..4].copy_from_slice(&(list.len() as u16).to_be_bytes());
-        ext.extend_from_slice(&list);
+        exts.extend_from_slice(&[0x00, 0x00]);
+        exts.extend_from_slice(&(list.len() as u16).to_be_bytes());
+        exts.extend_from_slice(&list);
+        // ALPN: type 0x0010, body = ProtocolNameList { len, [ len, name ]... }
+        if !alpns.is_empty() {
+            let mut protos = Vec::new();
+            for proto in alpns {
+                protos.push(proto.len() as u8);
+                protos.extend_from_slice(proto.as_bytes());
+            }
+            let mut body = Vec::with_capacity(protos.len() + 2);
+            body.extend_from_slice(&(protos.len() as u16).to_be_bytes());
+            body.extend_from_slice(&protos);
+            exts.extend_from_slice(&[0x00, 0x10]);
+            exts.extend_from_slice(&(body.len() as u16).to_be_bytes());
+            exts.extend_from_slice(&body);
+        }
 
         let mut body = vec![0x03, 0x03];
         body.extend_from_slice(&[0u8; 32]); // random
         body.push(0); // session id length
         body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]); // one cipher suite
         body.extend_from_slice(&[0x01, 0x00]); // one compression method
-        body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
-        body.extend_from_slice(&ext);
+        body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        body.extend_from_slice(&exts);
 
         let mut handshake = vec![0x01, 0, 0, 0];
         handshake[1..4].copy_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
@@ -2231,6 +2865,50 @@ mod tests {
         let mut hello = client_hello("x.cn");
         hello.truncate(50);
         assert_eq!(parse_sni(&hello), None);
+    }
+
+    #[test]
+    fn reads_the_alpn_list_the_client_offered() {
+        assert_eq!(
+            parse_alpn(&client_hello_with("a.cn", &["h2", "http/1.1"])),
+            vec!["h2".to_string(), "http/1.1".to_string()]
+        );
+        assert_eq!(
+            parse_alpn(&client_hello_with("a.cn", &["h2"])),
+            vec!["h2".to_string()],
+            "只有 h2 时也要如实读出来"
+        );
+        assert!(
+            parse_alpn(&client_hello("a.cn")).is_empty(),
+            "没有 ALPN 扩展时返回空列表，而不是瞎猜"
+        );
+        assert!(parse_alpn(b"not tls at all").is_empty());
+    }
+
+    /// The gate that makes a catch-all whitelist safe: terminate only what said HTTP/1.1.
+    #[test]
+    fn only_http1_clients_get_their_tls_terminated() {
+        assert_eq!(
+            decrypt_decision(&client_hello_with("a.cn", &["h2", "http/1.1"])),
+            DecryptDecision::Http1
+        );
+        assert_eq!(
+            decrypt_decision(&client_hello_with("a.cn", &["http/1.1"])),
+            DecryptDecision::Http1
+        );
+        assert!(matches!(
+            decrypt_decision(&client_hello_with("a.cn", &["h2"])),
+            DecryptDecision::Passthrough(reason) if reason.contains("HTTP/2")
+        ));
+        assert!(matches!(
+            decrypt_decision(&client_hello("a.cn")),
+            DecryptDecision::Passthrough(reason) if reason.contains("ALPN")
+        ));
+        // 非 TLS（比如用户把白名单填成了明文端口）：透传，不能当握手失败丢掉。
+        assert!(matches!(
+            decrypt_decision(b"GET / HTTP/1.1\r\n\r\n"),
+            DecryptDecision::Passthrough(_)
+        ));
     }
 
     #[test]
@@ -2390,13 +3068,7 @@ mod tests {
     /// R4 隔离：一台设备只能看到自己 IP 的流量，同网段的另一台设备不能被并入。
     #[test]
     fn a_device_attached_on_one_ip_never_sees_another_clients_traffic() {
-        let routes = vec![Route {
-            serial: "07724S000011".to_string(),
-            ip: Some(Ipv4Addr::new(172, 21, 33, 12)),
-            offset_secs: 0,
-            shared: Arc::new(Mutex::new(ProxyBuffer::default())),
-            stop: Arc::new(AtomicBool::new(false)),
-        }];
+        let routes = vec![route("07724S000011", [172, 21, 33, 12])];
         assert!(
             route_for(&routes, IpAddr::V4(Ipv4Addr::new(172, 21, 33, 100))).is_none(),
             "同网段的另一台设备不能并入已绑定设备的表格"
@@ -2432,6 +3104,7 @@ mod tests {
             offset_secs: 0,
             shared: Arc::clone(&shared),
             stop: Arc::new(AtomicBool::new(false)),
+            decrypt: None,
         };
         let endpoint = runtime
             .ensure_listener_at(Ipv4Addr::LOCALHOST, 0)
@@ -2766,7 +3439,7 @@ mod tests {
             .unwrap()
             .ensure_listener_at(Ipv4Addr::LOCALHOST, 0)
             .expect("应能开启代理");
-        let mut capture = ProxyCapture::start(&runtime, &adb_path, &serial, 0, "test".into())
+        let mut capture = ProxyCapture::start(&runtime, &adb_path, &serial, 0, "test".into(), None)
             .expect("应能启动原生接口采集");
         let endpoint = capture.info().endpoint.clone();
         let mut client = TcpStream::connect(&endpoint).expect("应能连上内建代理");
@@ -2808,5 +3481,266 @@ mod tests {
             "代理应记录到明文 HTTP 请求: {rows:?}"
         );
         eprintln!("记录到 {} 条请求，设备代理已完整还原", rows.len());
+    }
+
+    /// 内建 MITM 的骨架验证：200 先回 → 用自家 CA 完成握手 → 解密后的请求被解析入库 →
+    /// 上游不可达时既回 502 又在行上留原因。不依赖真机与外网。
+    #[test]
+    fn mitm_tunnel_terminates_tls_and_records_a_readable_failure() {
+        use rustls::pki_types::ServerName;
+        use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+
+        let dir = std::env::temp_dir().join(format!("loglens-mitm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ca = Arc::new(tls::CertAuthority::load_or_create(&dir).unwrap());
+
+        // Bind then drop: the port is known-closed when the tunnel dials its upstream.
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shared = Arc::new(Mutex::new(ProxyBuffer::default()));
+
+        let server_shared = Arc::clone(&shared);
+        let server_ca = Arc::clone(&ca);
+        let tunnel = std::thread::spawn(move || {
+            let (client, _) = listener.accept().unwrap();
+            let decrypt = Decrypt::new(vec!["localhost".to_string()], server_ca);
+            // 走真实的入口：先读走 CONNECT 头，再进内建 MITM —— 直接调 handle_connect 会把
+            // 客户端已经发来的 CONNECT 字节留在 TLS 流里，握手必然 decode_error。
+            handle_connection(
+                client,
+                "test",
+                server_shared,
+                Arc::new(AtomicBool::new(false)),
+                0,
+                Some(decrypt),
+            );
+        });
+
+        let mut sock = TcpStream::connect(addr).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        sock.write_all(b"CONNECT localhost:443 HTTP/1.1\r\n\r\n").unwrap();
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            sock.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        assert!(
+            String::from_utf8_lossy(&head).starts_with("HTTP/1.1 200"),
+            "CONNECT 必须先被确认，否则客户端不会开始握手"
+        );
+
+        let mut roots = RootCertStore::empty();
+        roots.add(ca.ca_der()).unwrap();
+        let mut config = ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let conn = ClientConnection::new(
+            Arc::new(config),
+            ServerName::try_from("localhost").unwrap(),
+        )
+        .unwrap();
+        let mut tls = StreamOwned::new(conn, sock);
+        tls.write_all(
+            format!("GET /probe HTTP/1.1\r\nHost: localhost:{dead_port}\r\n\r\n").as_bytes(),
+        )
+        .unwrap();
+        let mut response = Vec::new();
+        let _ = tls.read_to_end(&mut response);
+        assert!(
+            String::from_utf8_lossy(&response).contains("502"),
+            "上游连不上必须给客户端一个 502，而不是静默断开: {}",
+            String::from_utf8_lossy(&response)
+        );
+
+        tunnel.join().unwrap();
+
+        let buffer = shared.lock().unwrap();
+        let row = buffer
+            .pending
+            .iter()
+            .find(|r| r.path == "/probe")
+            .expect("解密后的请求必须入库");
+        assert_eq!(row.scheme, "https");
+        assert!(!row.error.is_empty(), "上游失败要写在行上");
+        drop(buffer);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 用 IP 直连的客户端不发 SNI（RFC 6066）。此时选证要回落到 CONNECT 的 host，否则
+    /// 握手直接失败 —— 一条本来能走通（只记元数据）的隧道就被解密器「弄断」了。
+    #[test]
+    fn a_client_without_sni_still_gets_a_leaf_for_the_connect_host() {
+        use rustls::pki_types::ServerName;
+        use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+        use std::net::IpAddr;
+
+        let dir = std::env::temp_dir().join(format!("loglens-mitm-nosni-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ca = Arc::new(tls::CertAuthority::load_or_create(&dir).unwrap());
+
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shared = Arc::new(Mutex::new(ProxyBuffer::default()));
+        let server_ca = Arc::clone(&ca);
+        let server_shared = Arc::clone(&shared);
+        let tunnel = std::thread::spawn(move || {
+            let (client, _) = listener.accept().unwrap();
+            let decrypt = Decrypt::new(vec!["*".to_string()], server_ca);
+            handle_connection(
+                client,
+                "test",
+                server_shared,
+                Arc::new(AtomicBool::new(false)),
+                0,
+                Some(decrypt),
+            );
+        });
+
+        let mut sock = TcpStream::connect(addr).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        sock.write_all(format!("CONNECT 127.0.0.1:{dead_port} HTTP/1.1\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            sock.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+
+        let mut roots = RootCertStore::empty();
+        roots.add(ca.ca_der()).unwrap();
+        let mut config = ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        // IpAddress 作为 ServerName 时 rustls 不会发 SNI。
+        let conn = ClientConnection::new(
+            Arc::new(config),
+            ServerName::from(IpAddr::from([127, 0, 0, 1])),
+        )
+        .unwrap();
+        let mut tls = StreamOwned::new(conn, sock);
+        tls.write_all(
+            format!("GET /probe HTTP/1.1\r\nHost: 127.0.0.1:{dead_port}\r\n\r\n").as_bytes(),
+        )
+        .unwrap();
+        let mut response = Vec::new();
+        let _ = tls.read_to_end(&mut response);
+        assert!(
+            String::from_utf8_lossy(&response).contains("502"),
+            "无 SNI 也要能握手：{}",
+            String::from_utf8_lossy(&response)
+        );
+
+        tunnel.join().unwrap();
+        let buffer = shared.lock().unwrap();
+        assert!(
+            buffer.pending.iter().any(|r| r.path == "/probe"),
+            "无 SNI 的请求也要入库"
+        );
+        drop(buffer);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 客户端拒绝证书时给的建议必须区分「没装 CA」和「装了但 App 不认」——
+    /// 两者的修法完全不同，而 alert 本身已经能区分。
+    #[test]
+    fn a_refusal_alert_tells_the_reader_what_to_fix() {
+        assert!(tls_refusal_hint("received fatal alert: CertificateUnknown").contains("不信任"));
+        assert!(tls_refusal_hint("received fatal alert: UnknownCA").contains("不信任"));
+        assert!(tls_refusal_hint("received fatal alert: BadCertificate").contains("无效"));
+        assert!(tls_refusal_hint("received fatal alert: CertificateExpired").contains("过期"));
+        assert!(tls_refusal_hint("received fatal alert: HandshakeFailure").contains("固定"));
+        assert!(tls_refusal_hint("received fatal alert: DecryptError").contains("无法解析"));
+        assert!(tls_refusal_hint("connection reset by peer").contains("未说明原因"));
+    }
+
+    /// `*` 的安全性承诺：非 HTTP 的隧道不能因为「填了全解密」而被切断。
+    ///
+    /// 用一个只认 6 个原始字节的上游冒充 MQTT 之类的私有协议，验证字节原样到达、回包
+    /// 原样带回，并且表里那行写清了为什么没解密。
+    #[test]
+    fn a_wildcard_whitelist_relays_non_http_tunnels_byte_for_byte() {
+        let dir = std::env::temp_dir().join(format!("loglens-mitm-star-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ca = Arc::new(tls::CertAuthority::load_or_create(&dir).unwrap());
+
+        const FRAME: [u8; 6] = [0x10, 0x04, b'M', b'Q', b'T', b'T'];
+        const REPLY: [u8; 4] = [0x20, 0x02, 0x00, 0x00];
+
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream_port = upstream_listener.local_addr().unwrap().port();
+        let upstream = std::thread::spawn(move || {
+            let (mut sock, _) = upstream_listener.accept().unwrap();
+            let mut got = [0u8; 6];
+            sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            sock.read_exact(&mut got).unwrap();
+            sock.write_all(&REPLY).unwrap();
+            got
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shared = Arc::new(Mutex::new(ProxyBuffer::default()));
+        let server_shared = Arc::clone(&shared);
+        let tunnel = std::thread::spawn(move || {
+            let (client, _) = listener.accept().unwrap();
+            let decrypt = Decrypt::new(vec!["*".to_string()], ca);
+            handle_connection(
+                client,
+                "test",
+                server_shared,
+                Arc::new(AtomicBool::new(false)),
+                0,
+                Some(decrypt),
+            );
+        });
+
+        let mut sock = TcpStream::connect(addr).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        sock.write_all(format!("CONNECT 127.0.0.1:{upstream_port} HTTP/1.1\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            sock.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        assert!(String::from_utf8_lossy(&head).starts_with("HTTP/1.1 200"));
+
+        sock.write_all(&FRAME).unwrap();
+        let mut reply = [0u8; 4];
+        sock.read_exact(&mut reply).unwrap();
+        assert_eq!(reply, REPLY, "非 HTTP 隧道必须双向原样透传");
+        drop(sock);
+
+        assert_eq!(upstream.join().unwrap(), FRAME, "上游收到的字节不能被动过");
+        tunnel.join().unwrap();
+
+        let buffer = shared.lock().unwrap();
+        let row = buffer
+            .pending
+            .iter()
+            .find(|r| r.method == "CONNECT")
+            .expect("透传的隧道也要在表里留一行");
+        assert!(
+            row.status_text.contains("非 TLS"),
+            "行上要写清为什么没解密，实际是：{}",
+            row.status_text
+        );
+        // `mitm` 专指解密后的明文请求；这一行只有隧道元数据，仍是代理层的记录。
+        assert_eq!(row.source, "proxy");
+        drop(buffer);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

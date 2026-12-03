@@ -872,6 +872,22 @@ mark { background: rgba(250, 204, 21, .3); color: #ffe9a3; border-radius: 2px; }
 .net-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
 .net-controls .muted { font-size: 11px; }
 
+/* 内建 MITM 的白名单：默认留空 = 只记元数据，所以输入框不抢眼但要看得见 */
+.net-decrypt { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
+.net-decrypt-label { font-size: 11px; color: var(--text-dim); white-space: nowrap; }
+.net-decrypt-input {
+  flex: 1 1 260px; min-width: 170px; max-width: 460px;
+  padding: 5px 8px; font-size: 12px;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  color: var(--text); background: var(--bg-2);
+  border: 1px solid var(--border); border-radius: 6px;
+}
+.net-decrypt-input:focus { outline: none; border-color: var(--accent); }
+.net-decrypt-input:disabled { opacity: .55; cursor: not-allowed; }
+.net-decrypt-ca { font-size: 11px; color: var(--text-dim); white-space: nowrap; }
+.net-decrypt-note { margin: 0 0 6px; font-size: 11px; line-height: 1.5; color: var(--accent); }
+.net-decrypt-hint { margin: 0 0 10px; font-size: 11px; line-height: 1.5; color: var(--text-dim); }
+
 .net-table-wrap { border: 1px solid var(--border); border-radius: 8px; overflow: auto; max-height: 300px; }
 .net-table { width: 100%; border-collapse: collapse; font-size: 12px; }
 .net-table th {
@@ -1096,18 +1112,6 @@ mark { background: rgba(250, 204, 21, .3); color: #ffe9a3; border-radius: 2px; }
 .net-source.mitm { color: var(--warning); background: rgba(251, 191, 36, .14); }
 
 /* 外部 MITM：环境自检 / CA / 信任条件 / 启停的单入口面板 */
-.net-mitm { margin: 0 0 12px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-2); }
-.net-mitm-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
-.net-mitm-head b { font-size: 12px; color: var(--text); font-weight: 600; }
-.net-mitm-head .muted { font-size: 11px; }
-.net-mitm-status { display: grid; grid-template-columns: 64px 1fr; gap: 4px 10px; font-size: 11px; line-height: 1.5; margin-bottom: 10px; }
-.net-mitm-status > span:nth-child(odd) { color: var(--text-faint); }
-.net-mitm-status > span:nth-child(even) { overflow-wrap: anywhere; }
-.mitm-ok { color: var(--ok); }
-.mitm-warn { color: var(--warning); }
-.net-mitm-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
-.net-mitm-trust { margin: 6px 0; }
-.net-mitm-trust .empty-hint { margin: 2px 0; }
 
 /* ---------- client error log ---------- */
 .error-log-entry { position: relative; }

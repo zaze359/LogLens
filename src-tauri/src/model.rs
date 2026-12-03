@@ -314,6 +314,10 @@ pub struct ProxyCaptureOptions {
     pub serial: String,
     /// Local TCP port for the built-in proxy. 0 = pick the default.
     pub port: u16,
+    /// Domains whose TLS the built-in proxy may terminate (`a.example.com`, `*.example.com`).
+    /// Empty = metadata only, which is the default and the only honest answer on a device
+    /// that does not trust our CA.
+    pub decrypt_hosts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

@@ -5,7 +5,6 @@ mod commands;
 mod config_store;
 mod error_log;
 mod logcat;
-mod mitm;
 mod model;
 mod netcapture;
 mod netprobe;
@@ -14,6 +13,7 @@ mod proxy;
 mod rules;
 mod session;
 mod stream;
+mod tls;
 
 use session::AppState;
 use tauri::{Manager, RunEvent, WindowEvent};
@@ -60,10 +60,9 @@ pub fn run() {
             commands::stop_network_capture,
             commands::close_network_capture,
             commands::import_network_capture,
-            commands::mitm_status,
-            commands::export_mitm_ca,
-            commands::start_mitm_capture,
-            commands::stop_mitm_capture,
+            commands::builtin_ca_status,
+            commands::export_builtin_ca,
+            commands::install_ca_on_device,
             commands::configure_device_proxy,
             commands::restore_device_proxy,
             commands::start_proxy_server,

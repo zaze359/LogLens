@@ -4,6 +4,7 @@ import { reportClientError } from './error-report'
 import type {
   AdbDevice,
   AdbStatus,
+  BuiltinCaStatus,
   DeviceCaptureOptions,
   ErrorRecord,
   FileInfo,
@@ -16,8 +17,6 @@ import type {
   SearchHistoryEntry,
   SearchHits,
   StreamStatus,
-  MitmStartOptions,
-  MitmStatus,
   CdpCaptureOptions,
   NetworkPollResult,
   NetworkRequest,
@@ -152,6 +151,9 @@ export const ipc = {
     call<NetworkSessionInfo>('start_cdp_capture', { options: plain(options) }),
   startProxyCapture: (options: ProxyCaptureOptions) =>
     call<NetworkSessionInfo>('start_proxy_capture', { options: plain(options) }),
+  builtinCaStatus: () => call<BuiltinCaStatus>('builtin_ca_status'),
+  exportBuiltinCa: (dest: string) => call<void>('export_builtin_ca', { dest }),
+  installCaOnDevice: (serial: string) => call<string>('install_ca_on_device', { serial }),
   pollNetworkCapture: (id: string) =>
     call<NetworkPollResult>('poll_network_capture', { id }),
   queryNetworkRequests: (id: string) =>
@@ -165,14 +167,6 @@ export const ipc = {
     call<ProxyState>('configure_device_proxy', { serial, proxy }),
   restoreDeviceProxy: (serial: string) =>
     call<ProxyState>('restore_device_proxy', { serial }),
-
-  // --- external mitmproxy ---
-  mitmStatus: () => call<MitmStatus>('mitm_status'),
-  exportMitmCa: (dest: string) => call<void>('export_mitm_ca', { dest }),
-  startMitmCapture: (options: MitmStartOptions) =>
-    call<NetworkSessionInfo>('start_mitm_capture', { options: plain(options) }),
-  stopMitmCapture: (id: string) =>
-    call<NetworkPollResult>('stop_mitm_capture', { id }),
 
   // --- standalone proxy (no device involved) ---
   startProxyServer: (port: number) =>

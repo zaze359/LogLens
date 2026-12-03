@@ -428,15 +428,17 @@ npm run tauri build
 - **手动兜底**：即使内存里的 guard 已随上次进程消失，面板「清空」也会无条件把设备代理清空为直连。
 - 部分厂商 ROM 忽略 `settings put global http_proxy`，设置后会读回校验并明确报错，而不是假装成功。
 
-#### 外部 MITM 采集：原生 HTTPS 明文（一键入口）
+#### 内建 MITM：原生 HTTPS 明文（无外部进程）
 
-抓包面板的「外部 MITM 采集」把原本手敲命令的流程收进一个入口：
+抓包面板的「解密域名」直接在内建代理里做 TLS 终止，**不需要 mitmdump、不需要 Python、不额外开端口**。
 
-1. **内置 mitmdump，零安装**：打包时由 `scripts/prepare-mitmproxy.sh`（Windows 用 `.ps1`）下载 mitmproxy 官方预编译包（固定 12.3.1）放进 `src-tauri/resources/mitmproxy/`，随应用分发；macOS 53MB / Windows 84MB / Linux 103MB，运行时从应用资源目录定位，**不从 PATH 查找、不依赖用户装 Python**。macOS 上准备脚本会把官方 `mitmproxy.app/` 外壳去掉（改名 `runtime/`、删 `Info.plist`/`_CodeSignature`、建 `_internal → ../Frameworks` 软链），因此系统里**不会出现第二个"应用"、也不会触发 Gatekeeper 的「已损坏」弹窗**——客户端是直接执行其中的命令行二进制，不需要（也不应该）双击它。开发态首次运行需先执行 `bash scripts/prepare-mitmproxy.sh`（`--force` 可升级版本）；资源缺失时面板给出明确指引，不会留下进程或代理。CA 与配置通过 `--set confdir=<应用数据目录>/mitmproxy` 固定到应用私有目录，不写用户 HOME。
-2. **CA 引导**：显示内置 mitmdump 生成的 `mitmproxy-ca-cert.pem` 是否存在（首次启动会自动生成）。「导出 CA 证书」把证书复制到用户选定路径；应用**只导出证书并给命令文本**，不向设备系统分区写证书、不代点 Android 设置页。
-3. **进程与代理托管**：启动顺序为「预约设备 → 分配 19099 端口（与内建 18999 错开）→ 建权限收紧的临时目录 → 释放内置 add-on → 起 `mitmdump -s <addon> -p <port>` → 有界轮询监听 → 设设备代理 → 建 `source=mitm` 会话」；任一步失败都会杀进程、删临时文件并撤预约，设备代理不被动过。停止顺序相反：**先读 JSONL 入请求表**，再撤代理、杀进程、删临时目录。
-4. **信任条件（关键前提）**：面板复用环境体检结论。非 root 设备上 `mitm-root`（系统 CA）一定不可行；**只有目标 APK 自身声明了 `<debug-overrides>` 放行用户 CA，`mitm-debug` 才可能拿到原生明文，且 `CertificatePinner` 仍会让它失效**。体检只能看到 `DEBUGGABLE`，**看不到 APK 里有没有 `debug-overrides`**，所以这条显示为「条件待确认」，必须实测：装用户 CA + 抓一次 HTTPS，看请求是带完整请求头/响应体的明文进表，还是只有 `CONNECT`/SNI + `SSLHandshakeException`。明文进表才说明放行；握手失败则这台非 root 设备上拿不到原生明文，内置 mitmproxy 只能看元数据——这是 Android 7+ 的安全模型，工具无法绕过。用户 CA 安装步骤：`adb push` 导出的 pem 到 `/sdcard/` → 系统设置 → 安全 → 从存储安装；root 设备按 `subject_hash_old` 重命名写入 `/system/etc/security/cacerts/`（需手工执行，应用不写系统分区）。
-5. **互斥与回流**：与内建原生采集、手动 MITM 代理入口互斥（前端按钮禁用，后端 `begin_proxy_start` 预约 + 运行态检查双重兜底）。停止时 JSONL 经 `network::parse_capture_file` 回流到同一张请求表（「来源」列显示 `MITM`），解析失败保留临时文件并把路径报给用户。**临时 JSONL 含明文 token / Cookie，仅在采集期间存在，成功后立即删除。**
+1. **默认不解密**：白名单留空时只记 CONNECT 域名、SNI、耗时与字节数 —— 与之前的元数据能力完全一致，运行时零风险。
+2. **`*` = 全解密，且不会切断非 HTTP 流量**：解密前先看 ClientHello 的 ALPN，只终止自报 `http/1.1` 的隧道；无 ALPN（MQTT、私有协议）或仅 `h2` 的连接原样透传，并在请求表那行写明原因。因此首次启动、登录这类"还没见过的域名"开局就能看到明文，不需要先抓一轮再填白名单。
+3. **运行时 CA**：首次启用解密时生成 `<应用数据目录>/mitm/` 下的 `ca.pem` / `ca.der` / `ca-key.pem`（私钥 0600），按 SNI 现签叶子证书（397 天、serverAuth、SAN 覆盖主机名）。「导出 CA」可另存，「推送证书」会把 DER 写到 `/sdcard/Download/loglens-ca.crt` 并打开系统安全页。
+4. **信任前提（关键，无法由工具绕过）**：targetSdk ≥ 24 的 App **只信任系统 CA**，装进「用户凭据」的 CA 对它无效。两条可行路径：(a) 设备装用户 CA **且** APK 的 `network_security_config` 里有 `<certificates src="user"/>` 或 `<debug-overrides>`；(b) 把证书打进 APK：`<certificates src="@raw/loglens_ca"/>`，设备完全不用装。`CertificatePinner` 会让以上两条都失效。握手被拒时请求表会给出分级原因：`CertificateUnknown` 是信任问题，`HandshakeFailure` 多半是 pinning。
+5. **能力边界**：只协商 HTTP/1.1，仅走 h2 的接口抓不到；`101 Switching Protocols`（WebSocket）记录一行后关闭，升级后的帧不解密。明文只存在内存里，**不落盘**（没有 JSONL、没有临时目录）。
+
+
 
 #### 导入第三方工具结果
 
@@ -447,7 +449,7 @@ LOGLENS_JSONL=~/capture.jsonl mitmdump -s scripts/mitmproxy_jsonl.py -p 8080
 # 在面板「外部抓包工具」里填 <本机IP>:8080 → 复现问题 → 导入 capture.jsonl
 ```
 
-需要原生 HTTPS 明文时只能走外部 MITM（可 root 装系统证书，或目标 APK 带 `debug-overrides`）；这一入口与内建原生采集互斥，避免两个代理互相打架。
+需要原生 HTTPS 明文时用上面的内建解密（`*` 或指定域名），信任前提见那一节第 4 条；手动代理入口只用于 Charles / Fiddler 这类外部工具，两者不要同时用，会抢同一个设备全局代理。
 
 **复制 cURL**：选中任一请求，详情右上角「复制 cURL」会生成可直接粘贴到终端的命令（方法、URL、请求头、请求体）。自动跳过 `Host` / `Content-Length` / `Transfer-Encoding` / `Connection` / `Accept-Encoding` 这些由 curl 自行推导的字段；`CONNECT` 行（未解密的 HTTPS 隧道）不生成命令。请求头按原文复制，含真实 token / Cookie，粘贴到终端前请确认目标环境可信。
 

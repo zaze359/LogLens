@@ -7,7 +7,7 @@ import { errorMessage, ipc } from '../../lib/ipc'
 import { reportClientFlow } from '../../lib/error-report'
 import { formatMillis, timeMillis } from '../../lib/time'
 import type {
-  MitmStatus,
+  BuiltinCaStatus,
   NetworkCaptureStatus,
   NetworkPollResult,
   NetworkRequest,
@@ -28,7 +28,7 @@ const report = ref<ProbeReport | null>(null)
 const probing = ref(false)
 const busy = ref(false)
 /** 哪个通道正在启动/停止，让各通道的按钮只在自己的操作期间显示忙碌文案。 */
-const busyChannel = ref<'cdp' | 'proxy' | 'mitm' | ''>('')
+const busyChannel = ref<'cdp' | 'proxy' | ''>('')
 const error = ref('')
 
 /** `NetworkSessionInfo` plus the device the capture was started on, so a stale record can be matched to this tab. */
@@ -39,7 +39,7 @@ const statuses = ref<Record<string, NetworkCaptureStatus>>({})
 /**
  * 后端状态确认已经不存在的会话（例如 App 重启后，内存里的 id 指向一条早已不在的记录）。
  * 这类采集不再算作"运行中"：否则 `running` 一直为真，「开始采集」按钮永远置灰，
- * 只能关掉整个日志页才能重来。按通道（`proxy` / `cdp` / `mitm`）汇总，行上的「已停止」用它。
+ * 只能关掉整个日志页才能重来。按通道（`proxy` / `cdp`）汇总，行上的「已停止」用它。
  */
 const staleSources = computed<Record<string, true>>(() => {
   const stale: Record<string, true> = {}
@@ -69,9 +69,12 @@ const proxyInput = ref('')
 const proxyState = ref<ProxyState | null>(null)
 const showAdvanced = ref(false)
 
-/** 外部 MITM 的本机环境状态；由面板打开 / 启动时拉取，不进全局 store。 */
-const mitmStatus = ref<MitmStatus | null>(null)
-const mitmLoading = ref(false)
+/** 内建 MITM 的解密白名单（原始文本，逗号 / 换行 / 空格分隔）。 */
+const decryptHosts = ref('')
+const caStatus = ref<BuiltinCaStatus | null>(null)
+/** 推送安装的结果提示：安装器还差用户点一下，这句话得留在界面上。 */
+const caNote = ref('')
+const caInstalling = ref(false)
 
 /**
  * The device that currently owns the proxy / CDP forward. The dialog can switch its picker
@@ -123,12 +126,7 @@ const proxyRunning = computed(() =>
     (c) => c.source === 'proxy' && !staleSources.value[c.source] && statuses.value[c.id]?.running
   )
 )
-const mitmRunning = computed(() =>
-  captures.value.some(
-    (c) => c.source === 'mitm' && !staleSources.value[c.source] && statuses.value[c.id]?.running
-  )
-)
-const running = computed(() => cdpRunning.value || proxyRunning.value || mitmRunning.value)
+const running = computed(() => cdpRunning.value || proxyRunning.value)
 const events = computed(() =>
   Object.values(statuses.value).reduce((sum, s) => sum + s.events, 0)
 )
@@ -159,24 +157,7 @@ const canStartProxy = computed(
     proxyLive.value &&
     !proxyRunning.value &&
     !busy.value &&
-    !proxyState.value?.active &&
-    !mitmRunning.value
-)
-/**
- * 外部 MITM 与内建原生采集抢同一个设备全局代理，必须互斥；
- * 但 mitmdump 未安装时按钮仍可点，好让 installHint 在点击后直接呈现（AC1）。
- */
-const mitmStartEnabled = computed(
-  () =>
-    !!props.serial &&
-    props.connected &&
-    !busy.value &&
-    !proxyRunning.value &&
     !proxyState.value?.active
-)
-/** 体检得到的两条 MITM 信任路线，诚实呈现「哪一条不满足」，不谎称可看明文。 */
-const mitmTrustRoutes = computed(() =>
-  (report.value?.routes ?? []).filter((route) => route.id === 'mitm-root' || route.id === 'mitm-debug')
 )
 /** 空表引导文案只提当前在跑的通道，否则只开原生采集的人会被 H5 的说法带偏。 */
 const emptyHint = computed(() => {
@@ -184,9 +165,6 @@ const emptyHint = computed(() => {
     return fileMode.value && requests.value.length === 0
       ? '这份抓包文件里没有解析出请求。'
       : '暂无请求。可以开始 H5 / 原生接口采集，或导入一份 HAR / JSONL 抓包文件。'
-  }
-  if (mitmRunning.value && !cdpRunning.value && !proxyRunning.value) {
-    return '等待外部 MITM 请求…（证书条件不满足时只能看到失败行）'
   }
   if (cdpRunning.value && proxyRunning.value) {
     return '等待设备请求…（在 App 里触发接口调用或打开 H5 页面）'
@@ -221,16 +199,6 @@ const proxyStartHint = computed(() => {
   // 代理是独立功能：没开启时引导用户先去开，而不是替用户偷偷拉起一个监听。
   if (!proxyLive.value) return '请先在顶栏点「代理」并开启代理，再开始原生接口采集'
   if (proxyState.value?.active) return '设备上已有手动代理，先在下方还原再开始'
-  if (mitmRunning.value) return '外部 MITM 采集正在使用设备代理，请先停止'
-  return ''
-})
-const mitmStartHint = computed(() => {
-  if (!props.serial) return '先选择设备'
-  if (!props.connected) return '设备已断开，重连后才能开始新的采集'
-  if (proxyRunning.value) return '内建原生采集正在使用设备代理，请先停止'
-  if (proxyState.value?.active) return '设备上已有手动代理，先在下方清空再开始'
-  if (mitmStatus.value && !mitmStatus.value.available) return mitmStatus.value.installHint
-  if (!mitmStatus.value) return '正在检测内置 mitmdump…'
   return ''
 })
 
@@ -587,24 +555,9 @@ async function pollAll(): Promise<void> {
   const epoch = clearEpoch
   let settled: PromiseSettledResult<NetworkPollResult>[]
   try {
-    // 外部 MITM 的明文在停止时一次性回流，采集期间没有增量缓冲可 poll。
-    // 走 queryNetworkRequests 取同一张会话表的快照，合并逻辑仍只有下面这一份。
-    const pending: Promise<NetworkPollResult>[] = captures.value.map((c) => {
-      if (c.source !== 'mitm') return ipc.pollNetworkCapture(c.id)
-      return ipc.queryNetworkRequests(c.id).then((rows) => ({
-        id: c.id,
-        requests: rows,
-        added: rows.length,
-        status: {
-          sessionId: c.id,
-          running: statuses.value[c.id]?.running ?? false,
-          entryCount: rows.length,
-          events: 0,
-          target: c.label,
-          error: ''
-        }
-      }))
-    })
+    const pending: Promise<NetworkPollResult>[] = captures.value.map((c) =>
+      ipc.pollNetworkCapture(c.id)
+    )
     settled = await Promise.allSettled(pending)
   } finally {
     polling = false
@@ -702,24 +655,81 @@ async function pollAll(): Promise<void> {
   }
 }
 
-/** 停止外部 MITM 时把回流的整批请求并入表格，键与轮询结果一致，不会重复。 */
-function upsertRows(rows: NetworkRequest[]): void {
-  if (rows.length === 0) return
-  const byKey = new Map(requests.value.map((row) => [`${row.source}-${row.index}`, row]))
-  for (const row of rows) byKey.set(`${row.source}-${row.index}`, row)
-  requests.value = [...byKey.values()].sort((a, b) =>
-    (a.timeKey || '99:99:99.999').localeCompare(b.timeKey || '99:99:99.999')
-  )
+/** 内建 MITM 的白名单：逗号 / 中文逗号 / 换行 / 空格都算分隔符，空项丢弃。 */
+const decryptList = computed(() =>
+  decryptHosts.value
+    .split(/[\s,，]+/)
+    .map((item) => item.trim())
+    .filter(Boolean)
+)
+
+/** CA 状态只是提示，读不到不该挡住抓包。 */
+async function refreshCa(): Promise<void> {
+  try {
+    caStatus.value = await ipc.builtinCaStatus()
+  } catch {
+    caStatus.value = null
+  }
 }
 
-async function refreshMitmStatus(): Promise<void> {
-  mitmLoading.value = true
+async function exportBuiltinCa(): Promise<void> {
+  error.value = ''
   try {
-    mitmStatus.value = await ipc.mitmStatus()
+    const dest = await saveDialog({
+      title: '保存 LogLens 内建 CA 证书',
+      defaultPath: 'loglens-ca.pem',
+      filters: [{ name: '证书文件', extensions: ['pem', 'crt', 'cer'] }]
+    })
+    if (!dest) return
+    await ipc.exportBuiltinCa(dest)
+    await refreshCa()
   } catch (e) {
     error.value = errorMessage(e)
+  }
+}
+
+/**
+ * 把当前表格里出现过的 CONNECT 域名一键填进白名单。
+ *
+ * 想「全解」可以直接填 `*`；这里给的是另一种取舍：只解已经见过的域名，清单看得见、删得掉。
+ */
+function importObservedHosts(): void {
+  const seen = new Set(decryptList.value)
+  if (seen.has('*')) {
+    caNote.value = '已经是全解密（*），不需要再导入具体域名。'
+    return
+  }
+  const before = seen.size
+  for (const row of requests.value) {
+    if (row.method === 'CONNECT' && row.host) seen.add(row.host.trim())
+  }
+  if (seen.size === before) {
+    caNote.value = '当前表格里没有新的 CONNECT 域名。先跑一轮采集，域名就会出现在表里。'
+    return
+  }
+  decryptHosts.value = [...seen].join(', ')
+  caNote.value = `已从当前表格导入 ${seen.size - before} 个域名，共 ${seen.size} 个。重启采集后生效。`
+}
+
+/**
+ * 推到设备并打开系统安装页。非 root 设备没有静默安装用户 CA 的接口，
+ * 这里只能把「找到文件 → 进入安装入口」这两步自动化掉，最后一下点击必须由用户完成。
+ */
+async function installCaOnDevice(): Promise<void> {
+  if (!props.serial) {
+    error.value = '请先选择一台已授权的设备'
+    return
+  }
+  error.value = ''
+  caInstalling.value = true
+  try {
+    caNote.value = await ipc.installCaOnDevice(props.serial)
+    await refreshCa()
+  } catch (e) {
+    caNote.value = ''
+    error.value = errorMessage(e)
   } finally {
-    mitmLoading.value = false
+    caInstalling.value = false
   }
 }
 
@@ -796,8 +806,7 @@ async function prepareLive(): Promise<void> {
       const nextStatuses = { ...statuses.value }
       for (const c of orphans) {
         delete nextStatuses[c.id]
-        const cleanup = c.source === 'mitm' ? ipc.stopMitmCapture(c.id) : ipc.closeNetworkCapture(c.id)
-        void cleanup.catch(() => {})
+        void ipc.closeNetworkCapture(c.id).catch(() => {})
       }
       statuses.value = nextStatuses
       traceFlow('capture.ui.close', '清理失效采集会话', { count: orphans.length })
@@ -831,7 +840,11 @@ async function startProxy(): Promise<void> {
   error.value = ''
   try {
     await prepareLive()
-    const info = await ipc.startProxyCapture({ serial: props.serial, port: 0 })
+    const info = await ipc.startProxyCapture({
+      serial: props.serial,
+      port: 0,
+      decryptHosts: decryptList.value
+    })
     beginLive(info)
     traceFlow('capture.ui.start', '已提示重启被测 App', {
       id: info.id,
@@ -886,83 +899,12 @@ async function stopSource(source: 'cdp' | 'proxy'): Promise<void> {
   }
 }
 
-async function startMitm(): Promise<void> {
-  // 内置 mitmdump 资源缺失时按钮仍可点：把 installHint 直接显示出来，让用户知道下一步做什么。
-  if (mitmStatus.value && !mitmStatus.value.available && mitmStartEnabled.value) {
-    error.value = mitmStatus.value.installHint
-    return
-  }
-  if (!mitmStartEnabled.value) return
-  busy.value = true
-  busyChannel.value = 'mitm'
-  error.value = ''
-  try {
-    await prepareLive()
-    beginLive(await ipc.startMitmCapture({ serial: props.serial, port: 0 }))
-    await refreshMitmStatus()
-  } catch (e) {
-    error.value = errorMessage(e)
-    void refreshMitmStatus()
-  } finally {
-    busy.value = false
-    busyChannel.value = ''
-  }
-}
-
-async function stopMitm(): Promise<void> {
-  const targets = captures.value.filter((c) => c.source === 'mitm')
-  if (targets.length === 0) return
-  busy.value = true
-  busyChannel.value = 'mitm'
-  const failures: string[] = []
-  try {
-    for (const c of targets) {
-      try {
-        const result = await ipc.stopMitmCapture(c.id)
-        upsertRows(result.requests)
-        statuses.value = { ...statuses.value, [c.id]: result.status }
-      } catch (e) {
-        // 解析失败时后端保留临时 JSONL 并把路径写进错误，原文展示给用户。
-        failures.push(errorMessage(e))
-        const current = statuses.value[c.id]
-        if (current) statuses.value = { ...statuses.value, [c.id]: { ...current, running: false } }
-      }
-    }
-    if (Object.values(statuses.value).every((s) => !s.running)) stopPolling()
-    await refreshMitmStatus()
-    if (failures.length > 0) {
-      error.value = `停止外部 MITM 采集失败：${failures.join('；')}`
-      traceFlow('capture.ui.stop', '外部 MITM 回流失败', { failures: failures.length })
-    }
-  } finally {
-    busy.value = false
-    busyChannel.value = ''
-  }
-}
-
-async function exportCa(): Promise<void> {
-  error.value = ''
-  try {
-    const dest = await saveDialog({
-      title: '保存 mitmproxy CA 证书',
-      defaultPath: 'mitmproxy-ca-cert.pem',
-      filters: [{ name: '证书文件', extensions: ['pem', 'crt', 'cer'] }]
-    })
-    if (!dest) return
-    await ipc.exportMitmCa(dest)
-  } catch (e) {
-    error.value = errorMessage(e)
-  }
-}
-
 async function closeAll(): Promise<void> {
   stopPolling()
   const failures: string[] = []
   for (const c of captures.value) {
     try {
-      // mitm 会话在后端另有进程托管，必须走 stop 才会撤代理 / 杀进程 / 删临时文件。
-      if (c.source === 'mitm') await ipc.stopMitmCapture(c.id)
-      else await ipc.closeNetworkCapture(c.id)
+      await ipc.closeNetworkCapture(c.id)
     } catch (e) {
       // Best effort; ProxyGuard::drop is the final safety net.
       failures.push(errorMessage(e))
@@ -1100,9 +1042,9 @@ watch(
   () => [props.serial, props.active, props.connected] as const,
   async ([serial, active, connected], previous) => {
     if (!active) return
-    // 切到抓包工具时确认代理 / mitmdump 状态：两者都可能在别处刚变化。
+    // 切到抓包工具时确认代理与内建 CA 状态：两者都可能在别处刚变化。
     void refreshProxyServer()
-    void refreshMitmStatus()
+    void refreshCa()
     if (!serial) {
       report.value = null
       return
@@ -1113,8 +1055,7 @@ watch(
       report.value = null
       error.value = ''
       proxyState.value = null
-      mitmStatus.value = null
-      void refreshMitmStatus()
+      caNote.value = ''
       // The open detail panel shows a request from the previous device.
       selected.value = null
     }
@@ -1222,6 +1163,59 @@ defineExpose({ shutdown, isCapturing: running })
           <span class="muted">{{ countLabel }}</span>
         </div>
 
+        <!-- 内建 MITM：解密是按域名逐项选，默认只记元数据 -->
+        <div class="net-decrypt">
+          <label class="net-decrypt-label" for="net-decrypt-hosts">解密域名</label>
+          <input
+            id="net-decrypt-hosts"
+            v-model="decryptHosts"
+            class="net-decrypt-input"
+            type="text"
+            :disabled="proxyRunning"
+            placeholder="* 全部解密，或 api.example.com, *.corp.cn（留空只记元数据）"
+          />
+          <span class="net-decrypt-ca">
+            CA {{ caStatus?.exists ? '已生成' : '未生成' }}
+          </span>
+          <button
+            class="btn btn-sm btn-primary"
+            :disabled="caInstalling || busy"
+            title="把证书推到设备的 Download，并打开系统安全页引导安装"
+            @click="installCaOnDevice"
+          >
+            {{ caInstalling ? '推送中…' : '推送证书' }}
+          </button>
+          <button
+            class="btn btn-sm btn-muted"
+            :disabled="proxyRunning"
+            title="把当前表格里出现过的 CONNECT 域名全部填进白名单"
+            @click="importObservedHosts"
+          >
+            导入表中域名
+          </button>
+          <button class="btn btn-sm btn-muted" :disabled="busy" @click="exportBuiltinCa">
+            导出 CA
+          </button>
+        </div>
+        <p v-if="caNote" class="net-decrypt-note">{{ caNote }}</p>
+        <p class="net-decrypt-hint">
+          留空 = 完全不解密，只记 CONNECT 域名与耗时。填 <code>*</code>
+          即解密全部，可用 <code>*.example.com</code> 收窄到某个域。全解密不会切断非 HTTP
+          流量：只有客户端自报支持 HTTP/1.1 的隧道才会被解密，MQTT、私有协议与仅 HTTP/2
+          的连接原样透传（表里会写明原因）。设备需先信任导出的 CA，且目标包不能固定证书；只走
+          HTTP/2 的接口请用下面的「外部 MITM 采集」。
+        </p>
+        <p class="net-decrypt-hint">
+          只对<b>信任该 CA 的 App</b> 生效：targetSdk ≥ 24 的 App 默认只信系统 CA，装在设备里的
+          用户 CA 对它无效（Charles / Fiddler / mitmproxy 抓它同样失败）。抓第三方 App 只能用带
+          root 的设备；抓自家 App，在 <code>network_security_config</code> 里加
+          <code>&lt;certificates src="user"/&gt;</code> 或 <code>@raw</code> 一次即可。
+        </p>
+        <p class="net-decrypt-hint">
+          装 CA 本身还有两个前提：设备已设<b>屏幕锁定</b>（Android 11+ 强制），以及从<b>系统设置</b>
+          里安装 —— 部分 ROM 会拦截一切外部来源，点证书文件只会弹「请到设置中安装」的框。
+        </p>
+
         <!-- 未开启代理时，与其让按钮置灰，不如直接给一个能点的引导按钮 -->
         <p v-if="!proxyLive && !proxyRunning" class="net-start-hint">
           原生接口采集需要先用代理抓包。请先
@@ -1238,122 +1232,15 @@ defineExpose({ shutdown, isCapturing: running })
         <!-- 用户只关心能力边界：每条通道一句话说清支持什么、不支持什么 -->
         <ul class="net-capability">
           <li>
-            <b>原生接口</b>（内建代理）：支持 HTTP 明文全文；不支持 HTTPS 解密，
-            只能拿到域名、SNI、耗时与字节数。采集结束会把设备代理清空为直连。
+            <b>原生接口</b>（内建代理）：支持 HTTP 明文全文；HTTPS 默认只记域名、SNI、耗时与字节数，
+            在上面填了解密域名（或 <code>*</code>）并让设备信任 CA 后，才拿得到明文。采集结束会把设备代理清空为直连。
           </li>
           <li>
             <b>H5 采集</b>（WebView CDP）：支持 WebView 内的 HTTPS 明文；不支持 App 的原生接口请求，
             那部分请用原生抓包。
           </li>
-          <li>
-            <b>外部 MITM</b>（mitmdump）：可拿原生 HTTPS 明文，前提是设备信任 mitmproxy CA；
-            与上面的内建原生采集互斥。
-          </li>
         </ul>
 
-        <!-- 外部 MITM 单一入口：环境自检 / CA / 信任条件 / 启停集中在一处 -->
-        <div class="net-mitm">
-          <div class="net-mitm-head">
-            <b>外部 MITM 采集（原生 HTTPS 明文）</b>
-            <span class="muted">
-              {{
-                mitmLoading
-                  ? '检测中…'
-                  : mitmStatus?.available
-                    ? mitmStatus.version
-                      ? `mitmdump ${mitmStatus.version}`
-                      : 'mitmdump 已就绪'
-                    : 'mitmdump 未安装'
-              }}
-            </span>
-          </div>
-          <div class="net-mitm-status">
-            <span class="muted">mitmdump</span>
-            <span :class="mitmStatus?.available ? 'mitm-ok' : 'mitm-warn'">
-              {{
-                mitmStatus?.available
-                  ? mitmStatus.executable || '已找到'
-                  : mitmStatus?.installHint || '正在检测…'
-              }}
-            </span>
-            <span class="muted">CA 证书</span>
-            <span :class="mitmStatus?.caExists ? 'mitm-ok' : 'mitm-warn'">
-              {{
-                mitmStatus?.caExists
-                  ? mitmStatus.caPath
-                  : '未生成；首次启动 mitmdump 会自动生成'
-              }}
-            </span>
-            <span class="muted">设备代理</span>
-            <span :class="mitmRunning ? 'mitm-ok' : 'muted'">
-              {{
-                mitmRunning
-                  ? mitmStatus?.endpoint || '运行中'
-                  : mitmStatus?.running
-                    ? '检测到残留进程，点「开始」可自动清理'
-                    : '未启用'
-              }}
-            </span>
-          </div>
-
-          <div class="net-mitm-actions">
-            <button
-              v-if="mitmRunning"
-              class="btn btn-sm btn-danger-ghost"
-              :disabled="busy"
-              title="读取 JSONL 入会话并撤设备代理、结束 mitmdump、删除临时文件"
-              @click="stopMitm"
-            >
-              {{ busyChannel === 'mitm' ? '停止中…' : '停止外部 MITM 采集' }}
-            </button>
-            <button
-              v-else
-              class="btn btn-sm"
-              :class="{ 'btn-primary': mitmStatus?.available }"
-              :disabled="!mitmStartEnabled || busy"
-              :title="mitmStartHint || undefined"
-              @click="startMitm"
-            >
-              {{ busyChannel === 'mitm' ? '启动中…' : '开始外部 MITM 采集' }}
-            </button>
-            <button
-              class="btn btn-sm"
-              :disabled="!mitmStatus?.caExists"
-              title="导出到本机后按下面的步骤安装到设备"
-              @click="exportCa"
-            >
-              导出 CA 证书
-            </button>
-            <button class="btn btn-ghost btn-sm" :disabled="mitmLoading" @click="refreshMitmStatus">
-              刷新检测
-            </button>
-          </div>
-          <p v-if="mitmStartHint" class="empty-hint warn">{{ mitmStartHint }}</p>
-
-          <div v-if="mitmTrustRoutes.length" class="net-mitm-trust">
-            <p class="empty-hint"><b>设备信任条件：</b>以下结论来自上面的环境体检。</p>
-            <p
-              v-for="route in mitmTrustRoutes"
-              :key="route.id"
-              class="empty-hint"
-              :class="{ warn: !route.available || !route.httpsPlaintext }"
-            >
-              {{ route.label }}：{{ route.available ? (route.httpsPlaintext ? '条件已满足' : '条件待确认') : '条件不满足' }} — {{ route.reason }}
-            </p>
-            <p class="empty-hint warn">
-              有证书固定（CertificatePinner）时即使放行也不会成功；条件不满足时不会看到 HTTPS 明文。
-            </p>
-          </div>
-          <p v-else class="empty-hint">点「运行环境体检」可判断这台设备的 CA 信任条件。</p>
-          <p class="empty-hint">
-            用户 CA 安装：adb push 导出的 pem 到 /sdcard/ → 系统设置 → 安全 → 从存储安装 → 选择 CA 证书。
-            Android 7+ release 包默认不信任用户 CA，还需 APK 声明 &lt;debug-overrides&gt;。
-          </p>
-          <p class="empty-hint">
-            root 设备：按 subject_hash_old 重命名后写入 /system/etc/security/cacerts/（需自行执行，
-            应用不会写系统分区）。停止采集后临时 JSONL 会自动删除，含 token / Cookie，请妥善保管导出文件。
-          </p>
-        </div>
 
         <!-- 请求筛选：与时间轴区间叠加生效，清空后只剩真实请求 -->
         <div v-if="requests.length > 0" class="net-filters">
@@ -1531,7 +1418,7 @@ defineExpose({ shutdown, isCapturing: running })
           </table>
         </div>
 
-        <!-- 手动代理：供外部 MITM 工具使用，与内建代理采集互斥 -->
+        <!-- 手动代理：给 Charles / Fiddler 这类外部工具用，与内建代理采集互斥 -->
         <div class="net-advanced">
           <button class="btn btn-ghost btn-sm" @click="showAdvanced = !showAdvanced">
             {{ showAdvanced ? '收起' : '展开' }} · 手动 MITM 代理设置（外部抓包工具）
@@ -1540,11 +1427,11 @@ defineExpose({ shutdown, isCapturing: running })
             <div class="form-row">
               <span class="form-label">代理</span>
               <input v-model="proxyInput" class="select mono" style="flex: 1" placeholder="例如 10.0.0.2:8080" />
-              <button class="btn btn-sm" :disabled="mitmRunning || !serial || !proxyInput" @click="configureProxy">设置</button>
-              <button class="btn btn-sm" :disabled="mitmRunning || !proxyState?.active" @click="restoreProxy">清空</button>
+              <button class="btn btn-sm" :disabled="!serial || !proxyInput" @click="configureProxy">设置</button>
+              <button class="btn btn-sm" :disabled="!proxyState?.active" @click="restoreProxy">清空</button>
             </div>
             <p class="empty-hint">
-              这里是给 Charles / Fiddler 等外部工具手动指向设备用的；上面「原生接口采集」与「外部 MITM 采集」都会自动设置代理，停止时统一清空为直连，三者不要同时用。
+              这里是给 Charles / Fiddler 等外部工具手动指向设备用的；上面「原生接口采集」会自动设置代理，停止时统一清空为直连，两者不要同时用。
               Android 7+ 的 release 包不信任用户 CA，HTTPS 明文仍取决于证书条件。
             </p>
             <p v-if="proxyState?.active" class="empty-hint warn mono">

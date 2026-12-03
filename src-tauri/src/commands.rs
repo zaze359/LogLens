@@ -5,7 +5,6 @@ use crate::adb;
 use crate::builtin;
 use crate::config_store::{self, RulesView};
 use crate::logcat::{self, LogcatParser, ParseOutcome};
-use crate::mitm;
 use crate::model::{
     CdpCaptureOptions, DeviceCaptureOptions, FileInfo, FilterSpec, LogEntry, NetworkPollResult,
     NetworkSessionInfo, OpenProgress, ProxyCaptureOptions, ProxyState, QueryResult, Rule,
@@ -26,7 +25,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 const MAX_OPEN_SESSIONS: usize = 4;
 
@@ -1110,6 +1109,7 @@ pub fn start_cdp_capture(
 /// so a crash cannot leave the phone dialling a dead port.
 #[tauri::command]
 pub fn start_proxy_capture(
+    app: AppHandle,
     options: ProxyCaptureOptions,
     state: State<'_, AppState>,
 ) -> Result<NetworkSessionInfo, String> {
@@ -1118,6 +1118,9 @@ pub fn start_proxy_capture(
         return Err("请先选择一台已授权的设备".to_string());
     }
     let adb_path = require_adb()?;
+    // Decryption is opt-in per domain: an empty whitelist never even creates the CA, so a
+    // user who only wants metadata never gets certificate files written to disk.
+    let decrypt = build_decrypt(&app, &options.decrypt_hosts)?;
     // The listen port belongs to the proxy feature; a device capture only binds to whatever
     // endpoint that proxy already publishes. Fail early with a message that names the fix,
     // so the UI never has to guess why a "start" did nothing.
@@ -1141,20 +1144,6 @@ pub fn start_proxy_capture(
     let Some(_starting) = state.begin_proxy_start(&serial) else {
         return Err("该设备正在启动原生接口采集，请稍候再试".to_string());
     };
-
-    // 对称互斥：外部 MITM 的进程 / 代理不在 network_captures 里，begin_proxy_start
-    // 也只挡并发启动。这里不拦住的话，两个入口会抢同一个设备全局代理。CDP 可并行。
-    {
-        let processes = state
-            .mitm_processes
-            .lock()
-            .map_err(|e| format!("状态锁异常: {e}"))?;
-        if processes.values().any(|process| process.serial == serial) {
-            return Err(
-                "该设备正在进行外部 MITM 采集。请先停止外部 MITM 采集，再开始原生接口采集。".to_string(),
-            );
-        }
-    }
 
     let replaced: Vec<String> = {
         let guards = state
@@ -1183,6 +1172,7 @@ pub fn start_proxy_capture(
         &serial,
         netcapture::device_tz_offset(&adb_path, &serial),
         id.clone(),
+        decrypt,
     )?;
     let endpoint = capture.info().endpoint.clone();
     let device_ip = capture.info().device_ip;
@@ -1410,302 +1400,157 @@ pub fn import_network_capture(
     Ok(info)
 }
 
-/* ------------------------------------------- external mitmproxy (D1 / D2) --- */
+/* ------------------------------------------------- built-in TLS termination --- */
 
-/// 内置 mitmdump / CA / 残留进程状态。缺失时不报错，而是给出明确的资源准备指引，
-/// 由面板据此呈现（错误语义属于 `start_mitm_capture`）。
+/// `<app config>/mitm` — the built-in CA's home.
+///
+/// The name stays `mitm` (rather than `ca`) so an existing install keeps using the
+/// certificate its `@raw` copy or device trust store was set up for.
+fn builtin_ca_dir(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    app.path()
+        .app_config_dir()
+        .map(|dir| dir.join("mitm"))
+        .map_err(|e| format!("无法定位应用数据目录: {e}"))
+}
+
+/// Turn the requested whitelist into a live decryption policy, or `None` for metadata-only.
+fn build_decrypt(
+    app: &AppHandle,
+    hosts: &[String],
+) -> Result<Option<Arc<crate::proxy::Decrypt>>, String> {
+    let hosts: Vec<String> = hosts
+        .iter()
+        .map(|host| host.trim().to_string())
+        .filter(|host| !host.is_empty())
+        .collect();
+    if hosts.is_empty() {
+        return Ok(None);
+    }
+    // Fail fast on a pattern that would match nothing (typo) or everything (breaks non-HTTP).
+    crate::tls::validate_patterns(&hosts)?;
+    let ca = crate::tls::CertAuthority::load_or_create(&builtin_ca_dir(app)?)?;
+    Ok(Some(crate::proxy::Decrypt::new(hosts, Arc::new(ca))))
+}
+
+/// 内置 CA 的位置与是否已生成，供面板展示「装哪张证书」。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuiltinCaStatus {
+    pub dir: String,
+    pub path: String,
+    pub exists: bool,
+}
+
 #[tauri::command]
-pub fn mitm_status(app: AppHandle, state: State<'_, AppState>) -> Result<mitm::MitmStatus, String> {
-    let detection = mitm::detect(&app);
-    let (running, endpoint) = {
-        let processes = state
-            .mitm_processes
-            .lock()
-            .map_err(|e| format!("状态锁异常: {e}"))?;
-        let endpoint = processes
-            .values()
-            .find(|process| process.running())
-            .map(|process| process.endpoint.clone())
-            .unwrap_or_default();
-        (!processes.is_empty(), endpoint)
-    };
-    Ok(mitm::MitmStatus {
-        available: detection.available,
-        executable: detection.executable,
-        version: detection.version,
-        install_hint: if detection.available {
-            String::new()
-        } else {
-            mitm::install_hint()
-        },
-        ca_path: mitm::ca_path(&app)?,
-        ca_exists: mitm::ca_exists(&app),
-        running,
-        endpoint,
+pub fn builtin_ca_status(app: AppHandle) -> Result<BuiltinCaStatus, String> {
+    let dir = builtin_ca_dir(&app)?;
+    let path = dir.join("ca.pem");
+    Ok(BuiltinCaStatus {
+        exists: path.exists(),
+        dir: dir.to_string_lossy().into_owned(),
+        path: path.to_string_lossy().into_owned(),
     })
 }
 
-/// 导出 mitmproxy 的 CA 证书到用户选定路径（dialog 在 UI 侧完成，这里只做复制）。
-/// 应用不代用户写设备系统分区，也不代替点击 Android 设置页（D2）。
+/// 导出内置 CA（设备安装用）。不存在时先创建，因为「导出」本身就意味着用户要用它。
 #[tauri::command]
-pub fn export_mitm_ca(app: AppHandle, dest: String) -> Result<(), String> {
-    let source = mitm::ca_path(&app)?;
-    if source.is_empty() || !Path::new(&source).is_file() {
-        return Err(
-            "尚未生成 CA 证书。请先启动一次外部 MITM 采集；mitmdump 首次运行会自动生成证书。".to_string(),
-        );
+pub fn export_builtin_ca(app: AppHandle, dest: String) -> Result<(), String> {
+    let dir = builtin_ca_dir(&app)?;
+    let ca = crate::tls::CertAuthority::load_or_create(&dir)?;
+    crate::tls::export_ca(&ca, Path::new(&dest))
+}
+
+/// 跑一条 `am start`，把「activity 不存在」也当失败。
+///
+/// `am start` 有时把 `Error: Activity not started` 打在输出里却仍然退出 0，只看退出码会把
+/// 「什么都没打开」误判成成功。
+fn am_start(adb: &Path, serial: &str, args: &[&str]) -> Result<(), String> {
+    let mut full: Vec<String> = ["-s", serial, "shell", "am", "start"]
+        .iter()
+        .map(|arg| arg.to_string())
+        .collect();
+    full.extend(args.iter().map(|arg| arg.to_string()));
+    let out = adb::run(adb, &full)?;
+    let lower = out.to_ascii_lowercase();
+    if lower.contains("error") || lower.contains("exception") {
+        return Err(out.trim().to_string());
     }
-    let dest = dest.trim();
-    if dest.is_empty() {
-        return Err("请选择证书保存路径".to_string());
-    }
-    fs::copy(&source, dest).map_err(|e| format!("导出 CA 证书失败: {e}"))?;
-    capture_flow("mitm.ca", "CA 证书已导出", &format!("dest={dest}"));
     Ok(())
 }
 
-/// 启动外部 mitmdump：检测 → 预约设备 → 启动进程 → 设代理 → 建会话。
-/// 失败时 mitm::start 已完成回滚（杀进程、删临时文件），设备代理不会被改动。
+/// 设备是否设了屏幕锁定（PIN / 图案 / 密码）。
+///
+/// Android 11+ 装用户 CA 的硬前提：没有安全锁屏时 `CertInstaller` 直接退出，用户只会看到
+/// 「点了没反应」。`locksettings get-disabled` 返回 `true` 即锁屏被禁用。查不到时不拦截 ——
+/// 让用户在系统界面里自己遇到，比被工具误判强。
+fn device_has_screen_lock(adb: &Path, serial: &str) -> bool {
+    let args: Vec<String> = ["-s", serial, "shell", "locksettings", "get-disabled"]
+        .iter()
+        .map(|arg| arg.to_string())
+        .collect();
+    match adb::run(adb, &args) {
+        Ok(out) => !out.trim().eq_ignore_ascii_case("true"),
+        Err(_) => true,
+    }
+}
+
+/// 把内置 CA 推到设备，并把人送到能装它的地方。
+///
+/// 三轮真机验证后的结论（这是一台定制 ROM 的平板，SDK 35）：
+/// - `am start -n com.android.certinstaller/.CertInstallerMain` → 弹「在"设置"中安装 CA 证书
+///   （由 Shell 提供）」，只有一个「关闭」，点了什么都不会发生；
+/// - 从文件管理器 / 系统文件选择器点同一个 `.crt` → 弹同一个框（文案变成「由文件提供」）；
+/// - `GET_CONTENT` 的结果需要回调接收方，而 `am` 早已退出，选择器只会关掉、什么也不装。
+///
+/// 也就是说这个 ROM 把 CA 安装锁死在「设置」内部，外部只能把文件放好并导航过去。所以这里
+/// 不再假装一键安装，只做三件确定有用的事：把文件放到 Download、检查锁屏前提、打开安全设置。
+///
+/// 推 **DER 内容 + `.crt` 后缀**：`.pem` 在不少 ROM 的 MimeTypeMap 里映射不到
+/// `application/x-x509-ca-cert`，用户从任何文件列表里都可能看不到它。
 #[tauri::command]
-pub fn start_mitm_capture(
-    app: AppHandle,
-    options: mitm::MitmStartOptions,
-    state: State<'_, AppState>,
-) -> Result<NetworkSessionInfo, String> {
-    let serial = options.serial.trim().to_string();
+pub fn install_ca_on_device(serial: String, app: AppHandle) -> Result<String, String> {
+    let serial = serial.trim().to_string();
     if serial.is_empty() {
         return Err("请先选择一台已授权的设备".to_string());
     }
     let adb_path = require_adb()?;
-
-    // 1) D1 v2：先确认内置资源可用，缺失时带准备指引返回，绝不碰设备。
-    let detection = mitm::detect(&app);
-    if !detection.available {
-        return Err(mitm::install_hint());
-    }
-    let confdir = mitm::confdir(&app)?;
-    capture_flow(
-        "mitm.start",
-        "请求启动外部 MITM 采集",
-        &format!("serial={serial} executable={}", detection.executable),
-    );
-
-    // 2) 预约设备：与内建原生采集抢全局代理时由 begin_proxy_start 兜底。
-    let Some(_starting) = state.begin_proxy_start(&serial) else {
-        return Err("该设备正在启动代理采集，请稍候再试".to_string());
-    };
-
-    // 内建原生采集的 ProxyGuard 存在 AnyCapture 内部（不在 state.proxy_guards），
-    // begin_proxy_start 只挡并发启动、不挡已运行的采集，必须单独查，否则两个入口
-    // 会同时写设备代理，停止时互相覆盖成死端口。CDP 不写代理，不在此列。
-    {
-        let captures = state
-            .network_captures
-            .lock()
-            .map_err(|e| format!("状态锁异常: {e}"))?;
-        if captures
-            .values()
-            .any(|capture| capture.is_proxy() && capture.serial() == serial)
-        {
-            return Err(
-                "该设备正在进行内建原生采集。请先停止原生采集，再开始外部 MITM 采集。".to_string(),
-            );
-        }
+    let dir = builtin_ca_dir(&app)?;
+    let _ca = crate::tls::CertAuthority::load_or_create(&dir)?;
+    // `load_or_create` 保证 ca.der 存在；推 DER 而不是 PEM，见函数注释。
+    let local = dir.join("ca.der");
+    if !local.exists() {
+        return Err("CA 证书文件缺失，请重新打开面板后再试".to_string());
     }
 
-    // 3) 互斥：手动代理与 mitm 不能并存；同设备上一轮残留的 mitm 进程直接接管替换
-    //    （前端刷新 / 崩溃后用户手里已没有它的 id，不给清理入口就永远开不了新的）。
-    let stale_ids: Vec<String> = {
-        let guards = state
-            .proxy_guards
-            .lock()
-            .map_err(|e| format!("状态锁异常: {e}"))?;
-        if guards.contains_key(&serial) {
-            return Err(
-                "该设备已有手动设置的代理。请先在「手动 MITM 代理设置」里点「清空」，再开始外部 MITM 采集。"
-                    .to_string(),
-            );
-        }
-        let processes = state
-            .mitm_processes
-            .lock()
-            .map_err(|e| format!("状态锁异常: {e}"))?;
-        processes
-            .values()
-            .filter(|process| process.serial == serial)
-            .map(|process| process.id.clone())
-            .collect()
-    };
-    if !stale_ids.is_empty() {
-        let stale: Vec<_> = {
-            let mut processes = state
-                .mitm_processes
-                .lock()
-                .map_err(|e| format!("状态锁异常: {e}"))?;
-            stale_ids
-                .iter()
-                .filter_map(|id| processes.remove(id))
-                .collect()
-        };
-        // 锁外 drop：ProxyGuard::drop 会跑 adb，不能在持锁时做。
-        for process in stale {
-            let id = process.id.clone();
-            drop(process);
-            if let Ok(mut sessions) = state.network_sessions.lock() {
-                sessions.remove(&id);
-            }
-        }
-        capture_flow("mitm.start", "已接管残留的 mitm 进程", &format!("serial={serial}"));
-    }
+    const REMOTE: &str = "/sdcard/Download/loglens-ca.crt";
+    let push = [
+        "-s".to_string(),
+        serial.clone(),
+        "push".to_string(),
+        local.to_string_lossy().into_owned(),
+        REMOTE.to_string(),
+    ];
+    adb::run(&adb_path, &push).map_err(|e| format!("推送证书到设备失败: {e}"))?;
 
-    let port = if options.port == 0 {
-        mitm::MITM_PORT
+    let locked = device_has_screen_lock(&adb_path, &serial);
+    // 这台设备的安全入口是 Safety Center；与凭据相关的入口都在它下面。
+    am_start(
+        &adb_path,
+        &serial,
+        &["-a", "android.settings.SECURITY_SETTINGS"],
+    )?;
+
+    if locked {
+        Ok(format!(
+            "证书已放到 Download。请进「加密与凭据 → 安装证书 → CA 证书」，选 loglens-ca.crt 并确认"
+        ))
     } else {
-        options.port
-    };
-    if mitm::port_in_use(port) {
-        return Err(format!(
-            "端口 {port} 已被占用。请关闭占用该端口的程序，或改用其他端口后重试。"
-        ));
+        Ok(format!(
+            "证书已放到 Download，但设备没有设置屏幕锁定 —— Android 要求先设 PIN/图案/密码，否则证书装不上。已在安全页：先点「设置屏幕锁定」，再进「加密与凭据 → 安装证书」选 loglens-ca.crt"
+        ))
     }
-
-    let id = format!("net-{}", state.next_id());
-    let process = mitm::start(&detection.executable, &serial, &id, port, &adb_path, &confdir)?;
-    let endpoint = process.endpoint.clone();
-    let device_ip = crate::proxy::device_ip(&adb_path, &serial)
-        .map(|ip| ip.to_string())
-        .unwrap_or_default();
-    let session = NetworkSession {
-        requests: Vec::new(),
-        device_ip,
-        label: format!("{} · 外部 MITM", device_label(&serial)),
-        source: "mitm".to_string(),
-        device: serial.clone(),
-        streaming: true,
-    };
-    let info = NetworkSessionInfo {
-        label: format!("{}（{}）", session.label, endpoint),
-        ..network_info(&id, &session)
-    };
-
-    // 锁只在这里短暂持有，不跨进程 IO。若第二把锁失败，process 随函数返回被 drop，
-    // 完整清理进程 / 代理 / 临时文件。
-    let mut sessions = state
-        .network_sessions
-        .lock()
-        .map_err(|e| format!("状态锁异常: {e}"))?;
-    let mut processes = state
-        .mitm_processes
-        .lock()
-        .map_err(|e| format!("状态锁异常: {e}"))?;
-    sessions.insert(id.clone(), session);
-    processes.insert(id.clone(), process);
-    capture_flow(
-        "mitm.start",
-        "外部 MITM 采集已就绪",
-        &format!("id={id} serial={serial} endpoint={endpoint}"),
-    );
-    Ok(info)
 }
 
-/// 停止外部 MITM：先读 JSONL 解析入会话，再 drop `MitmProcess`
-/// （撤代理 → kill + wait → 删临时文件）。解析失败保留临时文件并回报路径。
-/// 返回 `NetworkPollResult` 以便 UI 直接复用现有请求表逻辑，不新增数据源。
-#[tauri::command]
-pub fn stop_mitm_capture(
-    id: String,
-    state: State<'_, AppState>,
-) -> Result<NetworkPollResult, String> {
-    let mut process = {
-        let mut processes = state
-            .mitm_processes
-            .lock()
-            .map_err(|e| format!("状态锁异常: {e}"))?;
-        processes
-            .remove(&id)
-            .ok_or_else(|| "该外部 MITM 采集已停止".to_string())?
-    };
-    let jsonl_path = process.jsonl_path.clone();
-    let endpoint = process.endpoint.clone();
-
-    // 必须在 drop 之前读：drop 会删除临时目录。文件不存在表示抓包期间没有流量，
-    // 这是正常结果，不算解析失败。
-    let text = match fs::read_to_string(&jsonl_path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => {
-            process.preserve_temp_dir();
-            return Err(format!(
-                "读取 MITM 抓包结果失败（临时文件保留在 {}，含 token / Cookie，排查完请删除）: {e}",
-                jsonl_path.display()
-            ));
-        }
-    };
-    let mut rows = if text.trim().is_empty() {
-        Vec::new()
-    } else {
-        match mitm::parse_capture_jsonl(&text, &process.serial) {
-            Ok(rows) => rows,
-            Err(e) => {
-                process.preserve_temp_dir();
-                return Err(format!(
-                    "解析 MITM 抓包结果失败（临时文件保留在 {}，含 token / Cookie，排查完请删除）: {e}",
-                    jsonl_path.display()
-                ));
-            }
-        }
-    };
-
-    let (requests, entry_count, added) = {
-        let mut sessions = match state.network_sessions.lock() {
-            Ok(guard) => guard,
-            Err(e) => {
-                // 走到这里 rows 已在内存里但写不回会话，保留临时文件，别让明文抓包结果
-                // 随 process 的 Drop 一起消失。
-                process.preserve_temp_dir();
-                return Err(format!(
-                    "状态锁异常: {e}（临时文件保留在 {}，含 token / Cookie，排查完请删除）",
-                    jsonl_path.display()
-                ));
-            }
-        };
-        let Some(session) = sessions.get_mut(&id) else {
-            process.preserve_temp_dir();
-            return Err(format!(
-                "网络请求会话已失效（临时文件保留在 {}，含 token / Cookie，排查完请删除）",
-                jsonl_path.display()
-            ));
-        };
-        for row in &mut rows {
-            row.index = session.requests.len() as u32;
-        }
-        let added = rows.len() as u32;
-        session.requests.extend(rows);
-        session.streaming = false;
-        (session.requests.clone(), session.requests.len() as u32, added)
-    };
-
-    // 到这里才 drop：先撤代理、再杀进程、最后删临时目录。
-    drop(process);
-    capture_flow(
-        "mitm.stop",
-        "外部 MITM 采集已停止",
-        &format!("id={id} added={added} total={entry_count}"),
-    );
-    Ok(NetworkPollResult {
-        id: id.clone(),
-        requests,
-        status: netcapture::NetworkCaptureStatus {
-            session_id: id,
-            running: false,
-            entry_count,
-            events: 0,
-            target: endpoint,
-            error: String::new(),
-        },
-        added,
-    })
-}
 
 /// Set the device-wide HTTP proxy for the MITM route. The guard is dropped (which clears
 /// the device proxy) on `restore_device_proxy`, `close`, or app exit.

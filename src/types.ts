@@ -358,6 +358,16 @@ export interface ProxyCaptureOptions {
   serial: string
   /** 0 = 用默认端口 */
   port: number
+  /** 内建 MITM 允许解密的域名（精确或 *. 通配）；空数组 = 只记元数据 */
+  decryptHosts: string[]
+}
+
+/** 内建 MITM 的 CA 状态，镜像 `commands::BuiltinCaStatus`。 */
+export interface BuiltinCaStatus {
+  dir: string
+  path: string
+  /** 是否已生成；未生成时首次导出/启动解密会创建 */
+  exists: boolean
 }
 
 export interface NetworkSessionInfo {
@@ -397,32 +407,6 @@ export interface ProxyState {
   proxy: string
   original: string
   active: boolean
-}
-
-/** 外部 mitmproxy 的本机环境状态，镜像 `mitm.rs::MitmStatus`。 */
-export interface MitmStatus {
-  /** 是否找到内置 mitmdump 资源（不从 PATH 查找） */
-  available: boolean
-  /** 从应用资源目录解析到的绝对路径；缺失为空 */
-  executable: string
-  /** `mitmdump --version` 里的版本号 */
-  version: string
-  /** 内置资源缺失时的准备脚本指引；可用时为空 */
-  installHint: string
-  /** <应用配置目录>/mitmproxy/mitmproxy-ca-cert.pem */
-  caPath: string
-  caExists: boolean
-  /** 是否有本应用管理的 mitmdump 进程（含残留） */
-  running: boolean
-  /** 设备应指向的本机端点，如 192.168.1.8:19099 */
-  endpoint: string
-}
-
-/** 启动外部 MITM 采集的参数，镜像 `mitm.rs::MitmStartOptions`。 */
-export interface MitmStartOptions {
-  serial: string
-  /** 0 = 用默认端口 19099 */
-  port: number
 }
 
 export const LEVELS = ['V', 'D', 'I', 'W', 'E', 'F', 'A', 'S', '?']
