@@ -365,7 +365,7 @@ pub fn assess(evidence: &DeviceEvidence) -> (Vec<CaptureRoute>, String, String) 
         },
         steps: vec![
             "把 MITM 根证书按 subject_hash_old 命名后写入 /system/etc/security/cacerts/（Android 14+ 还需处理 APEX conscrypt 挂载）".into(),
-            "设置全局代理指向本机 mitmdump，启动抓包".into(),
+            "开启内建代理采集，解密域名填 * 覆盖全部主机".into(),
             "结束时删除代理设置，恢复设备网络".into(),
         ],
     });
@@ -400,7 +400,7 @@ pub fn assess(evidence: &DeviceEvidence) -> (Vec<CaptureRoute>, String, String) 
         available: true,
         reason: "不需要任何信任配置，任何时候都可用；HTTPS 只能看到目标域名，看不到 URL 路径与内容。".into(),
         steps: vec![
-            "设置全局代理指向本机 mitmdump".into(),
+            "开启内建代理采集，解密域名留空（只记元数据）".into(),
             "HTTPS 请求以 CONNECT host:443 形式出现，可统计域名、耗时与失败".into(),
             "或改用 VpnService 型工具导出 HAR / PCAP 拿 SNI、DNS 与连接时序".into(),
         ],

@@ -3,8 +3,8 @@
 //! Three producers feed this model:
 //!   * `har`  — the HAR 1.2 export every proxy (Charles, Fiddler, mitmproxy's
 //!              `har_dump.py`, Chrome DevTools) can write;
-//!   * `jsonl`— one compact JSON object per line, emitted by the bundled mitmproxy
-//!              add-on or by any other collector;
+//!   * `jsonl`— one compact JSON object per line, as emitted by mitmproxy's jsonl add-on
+//!              (or any collector producing the same shape; see `scripts/mitmproxy_jsonl.py`);
 //!   * `cdp`  — DevTools Protocol `Network.*` events from a WebView (see `cdp.rs`).
 //!
 //! Keeping a single `NetworkRequest` is what lets the existing filter/query machinery
@@ -268,7 +268,8 @@ pub fn parse_har(text: &str) -> Result<Vec<NetworkRequest>, String> {
         .collect())
 }
 
-/// Parse the one-object-per-line format produced by the bundled mitmproxy add-on.
+/// Parse the one-object-per-line format produced by mitmproxy's jsonl add-on
+/// (`scripts/mitmproxy_jsonl.py`), kept for importing traffic captured elsewhere.
 /// A malformed line is skipped instead of aborting the whole capture — a proxy that
 /// crashed mid-write should still leave every earlier request analysable.
 pub fn parse_jsonl(text: &str) -> Result<Vec<NetworkRequest>, String> {

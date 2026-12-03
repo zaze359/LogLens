@@ -213,9 +213,6 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
   fi
   # generate_context!() 编译期会读 icons/icon.png，缺了会直接编译失败
   run node "$ROOT/scripts/gen-icon.cjs" >/dev/null || die "生成开发态窗口图标失败"
-  # 内置 mitmproxy：打包前确保资源就绪，下载/解压失败立即中止，绝不产出残缺安装包
-  info "准备内置 mitmproxy 资源"
-  run bash "$ROOT/scripts/prepare-mitmproxy.sh" || die "内置 mitmproxy 资源准备失败，已中止打包"
 fi
 
 # ---------- 1. 打包图标 ----------
@@ -835,11 +832,6 @@ esac
   echo "| 打包方式 | $BUILD_DESC |"
   echo "| 签名 | $SIGNING_DESC |"
   echo "| 工具链 | Node $(node -v) / Rust ${CARGO_VERSION:-未知} / Tauri CLI ${TAURI_CLI:-未知} |"
-  local mitm_ver="未内置"
-  if [ -f "$ROOT/src-tauri/resources/mitmproxy/VERSION" ]; then
-    mitm_ver="$(cat "$ROOT/src-tauri/resources/mitmproxy/VERSION")"
-  fi
-  echo "| 内置 mitmproxy | $mitm_ver |"
   echo
   echo "## 文件"
   echo
