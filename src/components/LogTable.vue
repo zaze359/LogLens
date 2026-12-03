@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { currentHitIndex, loadMore, store } from '../stores/session'
+import { currentHitIndex, loadMore, loadRemainingEntries, store } from '../stores/session'
 import type { LogEntry } from '../types'
 
 const ROW_H = 26
@@ -10,6 +10,8 @@ const MSG_PADDING = 26
 const CONT_BADGE = 70
 /** Sanity cap: one 50k-char JSON payload must not make the table 400 000px wide. */
 const MAX_MSG_PX = 20000
+/** Within this many pixels of the bottom the view counts as "at the tail". */
+const TAIL_SLACK = 48
 
 const viewport = ref<HTMLElement | null>(null)
 const scrollTop = ref(0)
@@ -58,16 +60,37 @@ function measure(text: string): number {
  * column from the data — instead of a per-row `max-content` — keeps the width stable while
  * scrolling, since the browser would otherwise recompute it from whichever rows happen to be
  * rendered and the horizontal scrollbar would jump on every scroll.
+ *
+ * Measured incrementally: 「跳到最新」can append a hundred pages in one go, and re-measuring
+ * every entry per page would mean hundreds of thousands of `measureText` calls. Only the newly
+ * appended tail is measured; the cached width is dropped when the prefix is no longer the same
+ * entry objects (a new filter, a new tab, a cleared stream).
  */
-const msgWidth = computed(() => {
-  let worst = 0
-  for (const entry of store.entries) {
+let measuredCount = 0
+let measuredTail: LogEntry | null = null
+let measuredWorst = 0
+
+function worstMessageWidth(entries: LogEntry[]): number {
+  const prefixIntact =
+    measuredCount > 0 && entries.length >= measuredCount && entries[measuredCount - 1] === measuredTail
+  if (!prefixIntact) {
+    measuredCount = 0
+    measuredWorst = 0
+  }
+  for (let i = measuredCount; i < entries.length; i++) {
+    const entry = entries[i]
     const nl = entry.message.indexOf('\n')
     const line = nl < 0 ? entry.message : entry.message.slice(0, nl)
     const width = measure(line) + (entry.continuation > 0 ? CONT_BADGE : 0)
-    if (width > worst) worst = width
+    if (width > measuredWorst) measuredWorst = width
   }
-  const needed = Math.ceil(worst) + MSG_PADDING
+  measuredCount = entries.length
+  measuredTail = measuredCount > 0 ? entries[measuredCount - 1] : null
+  return measuredWorst
+}
+
+const msgWidth = computed(() => {
+  const needed = Math.ceil(worstMessageWidth(store.entries)) + MSG_PADDING
   // Never narrower than what is left of the viewport, so short logs still fill the width.
   return Math.min(Math.max(needed, 240), MAX_MSG_PX)
 })
@@ -76,9 +99,13 @@ const tableStyle = computed(
   () => ({ '--msg-w': `${msgWidth.value}px` }) as Record<string, string>
 )
 
+/** Last real client height; 0 while the pane is hidden with `v-show`. */
+let lastHeight = 0
+
 onMounted(() => {
   const el = viewport.value
   if (!el) return
+  lastHeight = el.clientHeight
   viewportHeight.value = el.clientHeight || 600
   observer = new ResizeObserver(() => {
     // Writing viewportHeight synchronously here changes the virtual row count and spacer
@@ -88,7 +115,13 @@ onMounted(() => {
     if (resizeRaf) return
     resizeRaf = requestAnimationFrame(() => {
       resizeRaf = 0
-      const next = el.clientHeight || 600
+      const raw = el.clientHeight
+      // 隐藏时（入口页 / 切到别的工具）这个元素是 0 高，scrollHeight 与 clientHeight 都是 0，
+      // 那时算出来的「在表尾」毫无意义 —— 冷启动打开文件正好落在这个窗口里。第一次拿到
+      // 真实高度才是滚动几何成立的时刻，在这里重算一次，否则「跳到最新」浮标永远不出现。
+      if (raw > 0 && lastHeight === 0) follow.value = distanceToBottom(el) < TAIL_SLACK
+      lastHeight = raw
+      const next = raw || 600
       if (next !== viewportHeight.value) viewportHeight.value = next
     })
   })
@@ -100,6 +133,17 @@ onBeforeUnmount(() => {
   observer?.disconnect()
 })
 
+function distanceToBottom(el: HTMLElement): number {
+  return el.scrollHeight - el.scrollTop - el.clientHeight
+}
+
+/**
+ * 补齐分页后主动把 `scrollTop` 拉到底会派发一次 scroll 事件，它和「用户滑到底」长得一模一样，
+ * 会顺手再续一页 —— 刚落到表尾的视图又被顶下去、浮标重现，看着就是「点了没反应，还在加载」。
+ * 程序性滚动后的这段时间里不自动续页；200ms 足够盖掉这次事件，用户真再滑一下就恢复。
+ */
+let autoLoadMutedUntil = 0
+
 function onScroll(e: Event): void {
   const el = e.target as HTMLElement
   scrollTop.value = el.scrollTop
@@ -108,27 +152,62 @@ function onScroll(e: Event): void {
   scrollLeft.value = el.scrollLeft
   // Remembered per tab, so switching away and back lands on the same line.
   store.scrollTop = el.scrollTop
-  const distance = el.scrollHeight - el.scrollTop - el.clientHeight
+  const distance = distanceToBottom(el)
   // Scrolling up opts out of auto-follow until the user comes back to the bottom.
-  follow.value = distance < 48
-  if (distance < 320) void loadMore()
+  follow.value = distance < TAIL_SLACK
+  if (distance < 320 && performance.now() >= autoLoadMutedUntil) void loadMore()
 }
 
-function jumpToLatest(): void {
-  follow.value = true
-  const el = viewport.value
-  if (el) el.scrollTop = el.scrollHeight
+/** 点击「跳到最新」后正在补分页：按钮这段时间不可再点，免得叠几只翻页循环。 */
+const jumping = ref(false)
+
+/**
+ * 定位到最后一条。
+ *
+ * 文件日志是分页加载的，`scrollTop = scrollHeight` 只能停在**已加载**的那一页末尾 —— 剩下的
+ * 得靠继续滚动续页。所以先把剩余分页补齐，再落表尾。
+ */
+async function jumpToLatest(): Promise<void> {
+  if (jumping.value) return
+  jumping.value = true
+  try {
+    // 补齐到结果集末尾才算「已是最新」。撞上限 / 超时时仍停在已加载表尾，浮标留着，
+    // 用户可以再点一次继续补，而不是被骗「已经到底」。
+    const reachedEnd = await loadRemainingEntries()
+    await nextTick()
+    const el = viewport.value
+    if (!el) return
+    autoLoadMutedUntil = performance.now() + 200
+    el.scrollTop = el.scrollHeight
+    scrollTop.value = el.scrollTop
+    store.scrollTop = el.scrollTop
+    follow.value = reachedEnd
+  } finally {
+    // 补齐过程中每一页都会触发 entries watcher。让它排队的那几轮都看到 `jumping`，
+    // 跳过对 `follow` 的重算——落点已经由这次跳转定好了，别被中间态改回去。
+    requestAnimationFrame(() => {
+      jumping.value = false
+    })
+  }
 }
 
 // New entries always append at the end, so a live capture looks frozen when the viewport
 // sits at the top. Follow the tail while streaming, and stop as soon as the user scrolls up.
+// Outside a live capture the same signal decides whether to offer「跳到最新」: a filter that
+// shortens the list clamps the offset, and the pill must not stay glued to the bottom.
 watch(
   () => store.entries.length,
   async () => {
-    if (!store.deviceStream || !follow.value) return
+    // 「跳到最新」正在补齐分页：落点由它决定，中间每一页都不该来回改 `follow`。
+    if (jumping.value || !viewport.value) return
     await nextTick()
     const el = viewport.value
-    if (el) el.scrollTop = el.scrollHeight
+    if (!el || jumping.value) return
+    if (store.deviceStream && follow.value) {
+      el.scrollTop = el.scrollHeight
+      return
+    }
+    follow.value = distanceToBottom(el) < TAIL_SLACK
   }
 )
 
@@ -147,7 +226,7 @@ watch(
     // A narrower tab clamps the offset without emitting a scroll event; resync so the
     // header does not stay shifted by the previous tab's horizontal position.
     scrollLeft.value = el.scrollLeft
-    follow.value = max - top < 48
+    follow.value = max - top < TAIL_SLACK
   }
 )
 
@@ -264,8 +343,15 @@ function segments(entry: LogEntry): Segment[] {
   <!-- Outside the scrolling `.table-body`: a sticky overlay inside the same scroller gets
        painted under `.table-rows`' compositor layer in WKWebView, so the pill was intermittently
        hidden behind log lines. Absolute within the non-scrolling wrapper avoids that entirely. -->
-  <div v-if="store.deviceStream && !follow" class="follow-jump">
-    <button class="btn btn-sm" @click="jumpToLatest">↓ 回到最新</button>
+  <div v-if="!follow && store.entries.length > 0" class="follow-jump">
+    <button
+      class="btn btn-sm"
+      :disabled="jumping"
+      :title="store.deviceStream
+        ? '回到最新一条日志'
+        : '跳到最新一条日志（先补齐未加载的分页）'"
+      @click="jumpToLatest"
+    >{{ jumping ? '定位中…' : '↓ 跳到最新' }}</button>
   </div>
   </div>
 </template>

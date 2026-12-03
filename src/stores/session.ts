@@ -1467,6 +1467,61 @@ export async function loadMore(): Promise<void> {
   }
 }
 
+/** 一次「跳到最新」最多补到多少条。再大就不值得整份塞进 webview（内存与渲染都会炸）。 */
+const TAIL_MAX_ENTRIES = 100_000
+/** 单次点击的补页预算。超时停在已加载处，绝不无限空转。 */
+const TAIL_BUDGET_MS = 15_000
+
+/** 是否有分页 / 刷新请求正在途中。 */
+function pageInFlight(): boolean {
+  return store.loading || store.loadingMore || paging
+}
+
+/** 让出一帧，给在途请求落地。 */
+function breathe(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 16))
+}
+
+/**
+ * 把当前结果集剩下的分页补齐，供「跳到最新」一次落到表尾。
+ *
+ * 「这轮没拿到新页」有两个完全不同的原因，必须分开对待：
+ *  - **有请求在途**（刷新、滚动触发的续页、查找的翻页）：`loadMore` 的并发守卫会直接
+ *    返回，这不是「到底了」。等它落地再试——否则一次点击只多出那 400 条，用户得反复点，
+ *    正是「点一下加载一些、又提示点跳到最新」的成因。
+ *  - **真取不到新页**（后端返回空 / 筛选在途中变了）：收手，绝不空转。
+ *
+ * 收尾只有三种：翻完了、撞上条数上限、超时。后两种停在已加载处并如实提示，不假装到底。
+ *
+ * @returns 是否真的补到了结果集末尾。调用方据此决定要不要继续显示「跳到最新」。
+ */
+export async function loadRemainingEntries(): Promise<boolean> {
+  // 实时流的 matched 会一边补一边涨，给它更短的预算：追不上就不追，让轮询继续把新行送进来。
+  const deadline = Date.now() + (store.deviceStream ? 3_000 : TAIL_BUDGET_MS)
+  for (;;) {
+    const matched = store.result?.matched ?? 0
+    const loaded = store.entries.length
+    if (loaded >= matched) return true
+    if (loaded >= TAIL_MAX_ENTRIES || Date.now() > deadline) break
+    await loadMore()
+    if (store.entries.length > loaded) continue
+    if (pageInFlight()) {
+      await breathe()
+      continue
+    }
+    // 没有在途请求却也没拿到新页：后端给不出更多了（或筛选刚变），收手。
+    return false
+  }
+  const matched = store.result?.matched ?? 0
+  if (store.entries.length >= matched) return true
+  // 实时流的积压由轮询一页页继续追加，不需要「继续下滑」这种文件日志的提示。
+  if (store.deviceStream) return false
+  setNotice(
+    `日志共命中 ${matched} 条，已定位到第 ${store.entries.length} 条；继续下滑可加载更多`
+  )
+  return false
+}
+
 let refreshTimer: ReturnType<typeof setTimeout> | null = null
 export function scheduleRefresh(): void {
   if (refreshTimer) clearTimeout(refreshTimer)
@@ -1653,8 +1708,14 @@ async function resolveDisplayRow(globalIndex: number): Promise<number> {
     const before = store.entries.length
     await loadMore()
     guard += 1
-    // 到底了，或者期间 filter 变了导致这页取不回来 —— 别死循环。
-    if (store.entries.length === before) break
+    if (store.entries.length > before) continue
+    // 被在途请求（刷新 / 另一页）挡住不等于「到底了」：等它落地再试，否则查找会停在半路。
+    if (pageInFlight()) {
+      await breathe()
+      continue
+    }
+    // 确实到底了，或期间 filter 变了导致这页取不回来 —— 别死循环。
+    break
   }
   return -1
 }

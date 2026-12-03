@@ -1,0 +1,2 @@
+{"file": ".trellis/spec/frontend/state-management.md", "reason": "分页请求、requestSeq/paging 竞态守卫与每标签滚动快照的既有约定"}
+{"file": ".trellis/spec/frontend/component-guidelines.md", "reason": "LogTable 组件结构与样式归属（全局 main.css）"}
