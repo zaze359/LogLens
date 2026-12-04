@@ -15,15 +15,16 @@
 │   ├── .side-workspaces（设备 + 文件；设备展开显示工具）
 │   └── .side-footer（版本号 / 更新入口）
 └── .app-main (flex column, min-width: 0)
-    ├── .workspace-head (40px)      ← 原 TopBar 的文件元信息
+    ├── .workspace-head (40px)      ← 仅文件工作区 / 欢迎页；设备视图不渲染
     ├── .banner (v-if，沿用)
     ├── .content-stage (flex: 1)    ← 欢迎页 / LogPane / 设备页 / 采集入口
+    │   ├── DeviceWorkbenchHead     ← 设备视图唯一的定位 / 重连行
     │   └── LogDetail (v-if selected, 右侧浮层)
     └── 浮层（Picker / JSON / 代理 / 更新 / 导入 / toast）
 ```
 
 - `.content-stage` 内部继续用 `v-show` 常驻挂载 `LogPane` 与每台 `DevicePage`；设备工具横条 `DeviceToolRail` 不再单独占内容区宽度，它的三棵树搬进左侧设备工作区下面。
-- `DeviceWorkbenchHead` / `DeviceCaptureBar` 仍留在内容区顶部，保持连接状态与采集入口跟随设备日志。
+- `DeviceWorkbenchHead` / `DeviceCaptureBar` 仍留在内容区顶部，保持连接状态与采集入口跟随设备日志；**设备视图不再渲染 `.workspace-head`**，避免设备名 / serial / 状态重复两行。
 - 日志详情回到 `LogPane` 内部、以 `v-if="store.selected"` 渲染的右侧抽屉；关闭只清 `store.selected`，未选中时不渲染也不占宽度。底部停靠栏整体移除。
 
 ## Data Flow

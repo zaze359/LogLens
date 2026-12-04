@@ -35,3 +35,10 @@ git status --short
 2. `LogPane.vue` 重新 import 并挂载 `<LogDetail v-if="store.selected" />`；`App.vue` 移除 `LogDetail` 引用，`.app-main` 不再有 `.detail-dock`。
 3. `main.css` 删除 `.detail-dock*` 规则，恢复 `.drawer` / `.drawer-head` / `.drawer-body` 样式。
 4. 同步更新 PRD / design 与前端规范中的布局约定；`npm run build` 复核。
+
+## 修正轮 2（用户反馈：设备定位重复）
+
+1. `App.vue` 的 `.workspace-head` 改为 `v-if="!store.deviceView"`，只服务文件工作区 / 欢迎页。
+2. 删除只为设备视图服务的 `device` / `deviceState` / `currentOpLabel` 计算与 `DEVICE_OPERATIONS`、`deviceBySerial` 导入，避免 `noUnusedLocals` 报错。
+3. 设备视图继续由 `DeviceWorkbenchHead` 单独承担设备名 / serial / 状态 / 重连 / 关闭；不再新增第二行。
+4. `npm run build` 复核。

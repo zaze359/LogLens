@@ -14,8 +14,7 @@ import ErrorLogPanel from './components/ErrorLogPanel.vue'
 import JsonFormatPanel from './components/JsonFormatPanel.vue'
 import ProxyServerPanel from './components/ProxyServerPanel.vue'
 import UpdatePanel from './components/UpdatePanel.vue'
-import { DEVICE_OPERATIONS } from './components/device/operations'
-import { deviceBySerial, deviceOp, init, loadFile, store } from './stores/session'
+import { deviceOp, init, loadFile, store } from './stores/session'
 
 let unlistenDrop: (() => void) | null = null
 
@@ -67,12 +66,8 @@ function deviceToolVisible(serial: string): boolean {
   return deviceOp(serial) !== 'log'
 }
 
-/* ---- 右侧标题栏：把旧顶栏的文件元信息收进当前工作区的标题行 ---- */
-const device = computed(() => deviceBySerial(store.activeSerial))
-const headTitle = computed<string>(() => {
-  if (store.deviceView) return device.value?.model || store.activeSerial || '设备工作区'
-  return store.fileInfo?.fileName || '未打开日志'
-})
+/* ---- 右侧标题栏：只服务文件工作区；设备视图的定位信息在 DeviceWorkbenchHead ---- */
+const headTitle = computed<string>(() => store.fileInfo?.fileName || '未打开日志')
 const readableSize = computed<string>(() => {
   const bytes = store.fileInfo?.sizeBytes ?? 0
   if (bytes <= 0) return ''
@@ -80,10 +75,6 @@ const readableSize = computed<string>(() => {
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`
 })
-const deviceState = computed<string>(() => device.value?.state || '')
-const currentOpLabel = computed<string>(
-  () => DEVICE_OPERATIONS.find((op) => op.id === currentOp.value)?.label || ''
-)
 const sourceBadge = computed<string>(() =>
   store.fileInfo?.source === 'stream' ? '实时' : ''
 )
@@ -120,16 +111,10 @@ onBeforeUnmount(() => {
     <AppSidebar />
 
     <main class="app-main">
-      <header class="workspace-head">
+      <!-- 设备视图的定位与重连只由 DeviceWorkbenchHead 显示一次，这里不再叠一行 -->
+      <header v-if="!store.deviceView" class="workspace-head">
         <strong class="workspace-head-title" :title="sourceTitle || headTitle">{{ headTitle }}</strong>
-        <div v-if="store.deviceView" class="workspace-head-meta">
-          <span class="mono">{{ store.activeSerial }}</span>
-          <span class="device-page-state" :class="{ warn: deviceState !== 'device' }">
-            {{ deviceState === 'device' ? '已连接' : deviceState || '未连接' }}
-          </span>
-          <span v-if="currentOpLabel">{{ currentOpLabel }}</span>
-        </div>
-        <div v-else-if="store.fileInfo" class="workspace-head-meta">
+        <div v-if="store.fileInfo" class="workspace-head-meta">
           <span v-if="readableSize">{{ readableSize }}</span>
           <span>{{ store.fileInfo.totalLines.toLocaleString() }} 行</span>
           <span>{{ store.fileInfo.entryCount.toLocaleString() }} 条</span>
