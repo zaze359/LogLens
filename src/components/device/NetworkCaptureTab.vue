@@ -1394,12 +1394,15 @@ defineExpose({ shutdown, isCapturing: running })
           <table class="net-table net-table-capture">
             <thead>
               <tr>
-                <th style="width: 88px">时间</th>
+                <!-- 列宽按「内容真实宽度 + 左右 padding(18)」给：
+                     时间 = HH:MM:SS.mmm 12 个等宽字符 ≈ 87px，给 106 才不会顶到「来源」；
+                     耗时要放得下五位毫秒（30568 ms ≈ 58px），给 74 才不会压住「大小」。 -->
+                <th style="width: 106px">时间</th>
                 <th style="width: 44px">来源</th>
                 <th style="width: 56px">方法</th>
                 <th>URL</th>
                 <th style="width: 150px">状态</th>
-                <th style="width: 66px">耗时</th>
+                <th style="width: 74px">耗时</th>
                 <th style="width: 68px">大小</th>
               </tr>
             </thead>
@@ -1420,7 +1423,7 @@ defineExpose({ shutdown, isCapturing: running })
                 <td><span class="net-source" :class="row.source">{{ sourceLabel(row) }}</span></td>
                 <td class="mono">{{ row.method }}</td>
                 <td class="mono"><span class="net-url" :title="row.url">{{ row.url }}</span></td>
-                <td class="mono" :class="statusClass(row)">
+                <td class="mono net-status-cell" :class="statusClass(row)">
                   <span class="net-status-text" :title="statusText(row)">{{ statusText(row) }}</span>
                 </td>
                 <td class="mono">{{ row.durationMs }} ms</td>

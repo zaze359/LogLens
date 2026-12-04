@@ -949,8 +949,13 @@ mark { background: rgba(250, 204, 21, .3); color: #ffe9a3; border-radius: 2px; }
   white-space: normal; overflow: hidden;
   word-break: break-all; line-height: 1.4;
 }
-/* 失败行会把完整错误塞进状态列：截断显示，全文留给 title，否则整张表被一条错误撑宽 */
-.net-status-text { display: inline-block; max-width: 240px; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
+/* 固定列宽的表里，单元格内容超出就会盖到右边列上。状态列的兜底：
+   CONNECT 行的「HTTPS 隧道 · SNI 域名」曾直接压住「耗时」「大小」。 */
+.net-status-cell { overflow: hidden; }
+/* 失败行会把完整错误塞进状态列，CONNECT 行塞的是「HTTPS 隧道 · SNI 域名」：
+   截断显示，全文留给 title。宽度必须跟着单元格走（100%）—— 写死 px 一旦比
+   列宽大，截断就失效，长文本照样溢出盖住后两列。 */
+.net-status-text { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
 .net-empty { text-align: center; color: var(--text-faint); padding: 26px 10px !important; }
 .net-ok { color: var(--ok); }
 .net-redirect { color: var(--warning); }
