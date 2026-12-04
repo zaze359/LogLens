@@ -4,6 +4,8 @@ import { deviceBySerial, deviceOp, registerDeviceCleanup } from '../../stores/se
 import DeviceControlTab from './DeviceControlTab.vue'
 import NetworkCaptureTab from './NetworkCaptureTab.vue'
 
+type ControlTab = InstanceType<typeof DeviceControlTab>
+
 /**
  * 网络请求工具的内容区 —— 这里只有这一件事的状态与开关；设备连没连上、怎么重连属于设备层
  * (`DeviceWorkbenchHead.vue`)，两个工具共用那一个头部，不在这里重复。
@@ -16,18 +18,20 @@ import NetworkCaptureTab from './NetworkCaptureTab.vue'
 const props = defineProps<{ serial: string }>()
 
 const networkTab = ref<InstanceType<typeof NetworkCaptureTab> | null>(null)
+const controlTab = ref<ControlTab | null>(null)
 const connected = computed(() => !!deviceBySerial(props.serial))
 const currentOp = computed(() => deviceOp(props.serial))
 /** 采集是否在跑。adb 断开后它仍可能为 true —— 代理还在设备上生效，采集照常继续。 */
 const capturing = computed(() => !!networkTab.value?.isCapturing)
 
 /**
- * Every function's cleanup, in one place. Today only the network tab holds device-side state
- * (a global proxy and a port forward); a future "install APK" / "shell" tool would add its
- * own `shutdown()` here, so closing the workspace can never leave the device configured.
+ * Every function's cleanup, in one place. The network tab owns device-side proxy state and
+ * the control tab owns screen recording; both expose `shutdown()` so closing the workspace
+ * never leaves a process or a setting on the device.
  */
 async function shutdownOperations(): Promise<void> {
   await networkTab.value?.shutdown()
+  await controlTab.value?.shutdown()
 }
 
 // The sidebar closes this workspace from outside the component, so cleanup is registered.
@@ -62,6 +66,7 @@ onBeforeUnmount(() => {
         :active="currentOp === 'network'"
       />
       <DeviceControlTab
+        ref="controlTab"
         v-show="currentOp === 'control'"
         :serial="serial"
         :connected="connected"

@@ -12,6 +12,7 @@ use crate::model::{
     RuleCategory, SearchHistoryEntry, SearchHits, StreamStatus, TimeTimeline,
 };
 use crate::rules::CompiledFilter;
+use crate::screenrecord::{ScreenRecordResult, ScreenRecordStatus, ScreenRecording};
 use crate::session::{AppState, LogSession, NetworkSession};
 use crate::stream::DeviceStream;
 use crate::{
@@ -1151,6 +1152,117 @@ pub fn save_screenshot(path: String, data: String) -> Result<(), String> {
         return Err("截图数据不是 PNG，已拒绝保存".to_string());
     }
     fs::write(path, bytes).map_err(|e| format!("保存截图失败: {e}"))
+}
+
+/// 开始录制设备屏幕。保存路径由前端对话框给出，录制期间只往设备临时文件写。
+#[tauri::command]
+pub fn start_screen_recording(
+    serial: String,
+    dest_path: String,
+    duration_seconds: u32,
+    state: State<'_, AppState>,
+) -> Result<ScreenRecordStatus, String> {
+    let serial = control_serial(&serial)?;
+    let adb_path = require_adb()?;
+    {
+        let recordings = state
+            .recordings
+            .lock()
+            .map_err(|e| format!("状态锁异常: {e}"))?;
+        if recordings.contains_key(&serial) {
+            return Err(format!(
+                "设备 {serial} 正在录像。请先停止当前录像，再开始新的录像。"
+            ));
+        }
+    }
+
+    let recording = ScreenRecording::start(&adb_path, &serial, &dest_path, duration_seconds)?;
+    let status = recording.status();
+    {
+        let mut recordings = state
+            .recordings
+            .lock()
+            .map_err(|e| format!("状态锁异常: {e}"))?;
+        if recordings.contains_key(&serial) {
+            drop(recordings);
+            // 两次 start 撞在一起：刚启动的这台必须立刻清掉，不能留在设备上录制。
+            let _ = recording.finish(false);
+            return Err(format!("设备 {serial} 正在录像，请稍后再试"));
+        }
+        recordings.insert(serial.clone(), recording);
+    }
+    capture_flow(
+        "device.record",
+        "设备录像已启动",
+        &format!("serial={serial} seconds={duration_seconds}"),
+    );
+    Ok(status)
+}
+
+/// 500ms 轮询：只做 try_wait 与一次轻量状态复制，不触碰设备文件。
+#[tauri::command]
+pub fn poll_screen_recording(
+    serial: String,
+    state: State<'_, AppState>,
+) -> Result<ScreenRecordStatus, String> {
+    let serial = control_serial(&serial)?;
+    let mut recordings = state
+        .recordings
+        .lock()
+        .map_err(|e| format!("状态锁异常: {e}"))?;
+    Ok(match recordings.get_mut(&serial) {
+        Some(recording) => recording.poll(),
+        None => ScreenRecordStatus {
+            serial,
+            ..Default::default()
+        },
+    })
+}
+
+/// 停止并保存到开始前选定的本地路径。adb pull 在阻塞线程池里跑，不冻结窗口。
+#[tauri::command]
+pub async fn stop_screen_recording(
+    serial: String,
+    state: State<'_, AppState>,
+) -> Result<ScreenRecordResult, String> {
+    let serial = control_serial(&serial)?;
+    let recording = {
+        let mut recordings = state
+            .recordings
+            .lock()
+            .map_err(|e| format!("状态锁异常: {e}"))?;
+        recordings
+            .remove(&serial)
+            .ok_or_else(|| "这台设备没有正在进行的录像".to_string())?
+    };
+    let result = tauri::async_runtime::spawn_blocking(move || recording.finish(true))
+        .await
+        .map_err(|e| format!("保存录像线程异常: {e}"))??;
+    capture_flow("device.record", "设备录像已保存", &format!("serial={serial}"));
+    result.ok_or_else(|| "录像已停止，但没有可保存的视频".to_string())
+}
+
+/// 取消录像：同样优雅停止，只是不拉取文件，设备临时 MP4 直接删除。
+#[tauri::command]
+pub async fn cancel_screen_recording(
+    serial: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let serial = control_serial(&serial)?;
+    let recording = {
+        let mut recordings = state
+            .recordings
+            .lock()
+            .map_err(|e| format!("状态锁异常: {e}"))?;
+        recordings
+            .remove(&serial)
+            .ok_or_else(|| "这台设备没有正在进行的录像".to_string())?
+    };
+    tauri::async_runtime::spawn_blocking(move || recording.finish(false))
+        .await
+        .map_err(|e| format!("取消录像线程异常: {e}"))??;
+    capture_flow("device.record", "设备录像已取消", &format!("serial={serial}"));
+    Ok(())
 }
 
 fn network_info(id: &str, session: &NetworkSession) -> NetworkSessionInfo {

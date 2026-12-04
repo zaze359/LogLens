@@ -20,6 +20,8 @@ import type {
   Rule,
   RuleCategory,
   RulesView,
+  ScreenRecordResult,
+  ScreenRecordStatus,
   SearchHistoryEntry,
   SearchHits,
   StreamStatus,
@@ -55,6 +57,7 @@ function plain<T>(value: T): T {
 const SILENT_COMMANDS = new Set([
   'poll_device_stream',
   'poll_network_capture',
+  'poll_screen_recording',
   'report_client_error',
   // Recording a failure of the diagnostics channel into that same channel cannot work
   // and would recurse: report -> failed list -> report -> ...
@@ -119,6 +122,19 @@ export const ipc = {
     call<DeviceScreenshot>('adb_screenshot', { serial }),
   saveScreenshot: (path: string, data: string) =>
     call<void>('save_screenshot', { path, data }),
+  /** 设备录像：先选本地 MP4 路径，再让后端启动 screenrecord。 */
+  startScreenRecording: (serial: string, destPath: string, durationSeconds: number) =>
+    call<ScreenRecordStatus>('start_screen_recording', {
+      serial,
+      destPath,
+      durationSeconds
+    }),
+  pollScreenRecording: (serial: string) =>
+    call<ScreenRecordStatus>('poll_screen_recording', { serial }),
+  stopScreenRecording: (serial: string) =>
+    call<ScreenRecordResult>('stop_screen_recording', { serial }),
+  cancelScreenRecording: (serial: string) =>
+    call<void>('cancel_screen_recording', { serial }),
 
   startDeviceStream: (options: DeviceCaptureOptions) =>
     call<FileInfo>('start_device_stream', { options: plain(options) }),

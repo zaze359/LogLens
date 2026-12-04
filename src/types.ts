@@ -197,6 +197,24 @@ export interface DeviceScreenshot {
   bytes: number
 }
 
+/** `adb shell screenrecord` 的轮询状态。finished 表示进程已退出但文件尚未拉取。 */
+export interface ScreenRecordStatus {
+  serial: string
+  running: boolean
+  finished: boolean
+  elapsedSeconds: number
+  durationSeconds: number
+  destPath: string
+  error: string
+}
+
+/** 停止并拉取成功后的本地 MP4。 */
+export interface ScreenRecordResult {
+  path: string
+  bytes: number
+  elapsedSeconds: number
+}
+
 /**
  * 设备抓取参数。只有一种模式：持续跟随的实时流。
  * `adb logcat` 启动时本身会先回放设备现有缓冲区，所以「已经发生的问题」也看得到。

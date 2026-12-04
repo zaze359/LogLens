@@ -11,6 +11,7 @@ mod netprobe;
 mod network;
 mod proxy;
 mod rules;
+mod screenrecord;
 mod session;
 mod stream;
 mod tls;
@@ -41,6 +42,10 @@ pub fn run() {
             commands::adb_activity_dump,
             commands::adb_screenshot,
             commands::save_screenshot,
+            commands::start_screen_recording,
+            commands::poll_screen_recording,
+            commands::stop_screen_recording,
+            commands::cancel_screen_recording,
             commands::start_device_stream,
             commands::poll_device_stream,
             commands::stop_device_stream,

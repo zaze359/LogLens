@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "Rust 进程所有权、测试与边界约定"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "命令错误返回中文 String 约定"}
+{"file": ".trellis/spec/frontend/component-guidelines.md", "reason": "新增 Vue 面板的组件结构约定"}
+{"file": ".trellis/spec/frontend/type-safety.md", "reason": "前后端 wire type 镜像约定"}

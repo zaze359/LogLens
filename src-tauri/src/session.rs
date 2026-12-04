@@ -10,6 +10,7 @@ use crate::netcapture::{AnyCapture, ProxyGuard};
 use crate::network::NetworkRequest;
 use crate::proxy::ProxyRuntime;
 use crate::rules::{compute_matches, CompiledFilter, TextMatcher};
+use crate::screenrecord::ScreenRecording;
 use crate::stream::DeviceStream;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -408,6 +409,9 @@ pub struct AppState {
     pub network_sessions: Mutex<HashMap<String, NetworkSession>>,
     /// One proxy guard per device. Dropping the guard clears the device proxy.
     pub proxy_guards: Mutex<HashMap<String, ProxyGuard>>,
+    /// Device screen recordings, keyed by serial. At most one per device; each owns an adb
+    /// child and a temporary MP4 on the device, so shutdown must finish every entry.
+    pub recordings: Mutex<HashMap<String, ScreenRecording>>,
     /// Serials whose proxy capture is *currently starting*. The duplicate check and the
     /// actual start are separated by several `adb` round trips, so without a reservation
     /// two near-simultaneous starts would both install a guard for the same device.
@@ -431,6 +435,7 @@ impl Default for AppState {
             network_captures: Mutex::new(HashMap::new()),
             network_sessions: Mutex::new(HashMap::new()),
             proxy_guards: Mutex::new(HashMap::new()),
+            recordings: Mutex::new(HashMap::new()),
             starting_proxies: Mutex::new(HashSet::new()),
             proxy_runtime: Arc::new(Mutex::new(ProxyRuntime::new())),
             import_cancels: Mutex::new(HashMap::new()),
@@ -473,6 +478,22 @@ impl AppState {
             stream.stop();
             stopped_streams += 1;
         }
+        // Take the recordings out under the lock, then finish them without holding it:
+        // pulling an MP4 is IO and must not block another command that needs this state.
+        let recordings: Vec<ScreenRecording> = self
+            .recordings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .drain()
+            .map(|(_, recording)| recording)
+            .collect();
+        let mut stopped_recordings = 0u32;
+        for recording in recordings {
+            stopped_recordings += 1;
+            if let Err(e) = recording.finish(true) {
+                crate::error_log::record_flow("device.record", "退出时保存录像失败", &e);
+            }
+        }
         let mut captures = self
             .network_captures
             .lock()
@@ -500,7 +521,7 @@ impl AppState {
             "app.shutdown",
             "已停止所有实时采集",
             &format!(
-                "streams={stopped_streams} captures={stopped_captures} proxyClosed={proxy_closed}"
+                "streams={stopped_streams} recordings={stopped_recordings} captures={stopped_captures} proxyClosed={proxy_closed}"
             ),
         );
     }
