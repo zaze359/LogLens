@@ -42,3 +42,11 @@ git status --short
 2. 删除只为设备视图服务的 `device` / `deviceState` / `currentOpLabel` 计算与 `DEVICE_OPERATIONS`、`deviceBySerial` 导入，避免 `noUnusedLocals` 报错。
 3. 设备视图继续由 `DeviceWorkbenchHead` 单独承担设备名 / serial / 状态 / 重连 / 关闭；不再新增第二行。
 4. `npm run build` 复核。
+
+## 修正轮 3（用户反馈：新工作区应显示面板而非下拉）
+
+1. `stores/session.ts` 增加 `newWorkspaceView: boolean`（初值 false）与 `showNewWorkspace()`；`activateTab` / `showDeviceWorkspace` / `setDeviceOp` 进入工作区时置 false。
+2. `AppSidebar.vue` 删除下拉菜单状态与模板，主按钮直接调用 `showNewWorkspace()`；默认工作区行同样走该入口。
+3. `App.vue` 的 `welcomeVisible` 纳入 `store.newWorkspaceView`；为真时隐藏 `.workspace-head`、`DeviceWorkbenchHead`、采集条、日志面板与设备页，只显示 `WelcomePanel`。
+4. `WelcomePanel.vue` 标题改为「新建工作区」，明确这是默认面板与新建入口共用的选择页。
+5. `main.css` 删除 `.side-menu` / `.side-caret` 等下拉样式；`npm run build` 复核。

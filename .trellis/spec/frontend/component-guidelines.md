@@ -103,6 +103,7 @@ const restoreTarget = computed(() => boundSerial.value || props.serial)
 - 「工作区」的粒度只有两种：一台设备、一个日志文件。`AppSidebar` 列出它们；设备控制 / 设备日志 / 网络请求是设备工作区下面的工具项，不是并列工作区。
 - 旧顶栏 (`TopBar.vue`) 与标签条 (`SessionTabs.vue`) 已删除。它们的入口分别迁到侧栏快捷入口 / 新工作区菜单，文件元信息迁到 `.workspace-head`。
 - 日志详情仍由 `LogPane` 内的 `LogDetail` 以 `v-if="store.selected"` 渲染成右侧浮层：选中才出现、关闭即卸载，不常驻、不放底部。
+- 「新建工作区」不是下拉菜单，而是右侧内容区里的一个视图态：`store.newWorkspaceView` + `showNewWorkspace()` 渲染 `WelcomePanel`；冷启动无工作区时它也默认显示。`activateTab` / `showDeviceWorkspace` / `setDeviceOp` 会把它置回 `false`。
 - 新增全局入口时放进 `AppSidebar` 的快捷入口或新工作区菜单，不要再恢复顶栏；新增设备工具时改 `device/operations.ts`，它会自动出现在侧栏设备工作区下。
 
 **Why**: 一个窗口只有一层导航能避免「顶栏按钮 / 标签条 / 设备工具栏」三处都声称自己是工作区切换器；详情按需浮层则不长期挤占日志表格的宽度。

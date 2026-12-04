@@ -11,7 +11,7 @@ const importBusy = computed(() => !!store.importTask)
   <section class="welcome">
     <div class="welcome-inner">
       <div class="brand-mark welcome-mark" aria-hidden="true">L</div>
-      <h1 class="welcome-title">从一份日志开始</h1>
+      <h1 class="welcome-title">新建工作区</h1>
       <p class="welcome-sub">
         打开本地日志，或连上一台 Android 设备实时抓取。解析与筛选都在这台机器上完成。
       </p>

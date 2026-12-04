@@ -10,7 +10,7 @@
 .app-shell (flex row, 100vh)
 ├── .app-sidebar (232px, flex column)
 │   ├── .side-brand
-│   ├── .side-new + 下拉菜单（新工作区）
+│   ├── .side-new（点击切到「新建工作区」面板，无下拉）
 │   ├── .side-quick（JSON / 代理 / 诊断 / 更新）
 │   ├── .side-workspaces（设备 + 文件；设备展开显示工具）
 │   └── .side-footer（版本号 / 更新入口）
@@ -30,16 +30,16 @@
 ## Data Flow
 
 - `AppSidebar` 不接收 props，直接读 `store.tabs` / `store.deviceWorkspaces` / `store.deviceOps` / `store.proxyServer` / `store.errorLogUnread` / `store.update.available`。
-- 行为继续调用已有 store 函数：`pickAndLoadFile`、`openDevicePicker`、`openJsonPanel`、`openProxyPanel`、`openErrorLog`、`openUpdatePanel`、`activateTab`、`closeTab`、`showDeviceWorkspace`、`closeDeviceWorkspace`、`deviceOp`、`setDeviceOp`、`deviceBySerial`。
-- 新工作区下拉菜单、工作区过滤输入是组件本地 `ref`，不进 store。
-- 标题栏从 `store.fileInfo` / `store.deviceView` / `store.activeSerial` 派生；设备视图显示设备名，文件视图显示文件名与元信息。
+- 侧栏调用 `showNewWorkspace`、`openJsonPanel`、`openProxyPanel`、`openErrorLog`、`openUpdatePanel`、`activateTab`、`closeTab`、`showDeviceWorkspace`、`closeDeviceWorkspace`、`deviceOp`、`setDeviceOp`、`deviceBySerial`。打开文件 / 连接设备由新建面板里的 `WelcomePanel` 继续调用 `pickAndLoadFile` / `openDevicePicker`。
+- 「新建工作区」是跨组件视图态（侧栏触发、内容区渲染），放进 store：`newWorkspaceView: boolean` + `showNewWorkspace()`。`activateTab` / `showDeviceWorkspace` / `setDeviceOp` 在进入工作区时置回 `false`，因此打开文件、连接设备或点选任一工作区都会自动退出该面板。工作区过滤输入仍是组件本地 `ref`。
+- 标题栏从 `store.fileInfo` / `store.deviceView` / `store.activeSerial` 派生；设备视图显示设备名，文件视图显示文件名与元信息。`newWorkspaceView` 为真时隐藏 `.workspace-head`，让新建面板独占右侧。
 - `LogDetail` 继续读 `store.selected`，复制原始行仍用 `navigator.clipboard` + `setNotice`。
 
 ## Compatibility & Risk
 
 - 旧 `TopBar.vue`、`SessionTabs.vue` 从 `App.vue` 移除并删除；所有入口必须在侧栏有等价物（含诊断日志未读角标、代理状态、版本号与更新提示点）。
 - 旧 `.tab` / `.topbar` 样式删除前确认没有别处引用；`.brand`、`.brand-mark`、`.source-badge`、`.live-dot` 等复用类保留。
-- `LogPane` 移除详情抽屉后，`.drawer` 相关样式删除；`.workspace` / `.main-pane` 仍被日志面板使用。
+- `LogPane` 继续保留详情抽屉（`v-if` 按需渲染），`.drawer` 样式保留；`.workspace` / `.main-pane` 仍被日志面板使用。
 - 浏览器预览（`!tauriReady`）里设备相关入口不可用时保持禁用或提示，不新增运行时异常。
 
 ## Validation

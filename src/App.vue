@@ -29,9 +29,10 @@ const currentOp = computed<string>(() =>
  */
 const welcomeVisible = computed<boolean>(
   () =>
-    !store.deviceView &&
-    store.tabs.length === 0 &&
-    store.deviceWorkspaces.length === 0
+    store.newWorkspaceView ||
+    (!store.deviceView &&
+      store.tabs.length === 0 &&
+      store.deviceWorkspaces.length === 0)
 )
 
 /**
@@ -39,7 +40,8 @@ const welcomeVisible = computed<boolean>(
  * 「设备日志」工具、且这台设备已经有日志时看它。隐藏时只是 `v-show`，实时流与滚动位置都留着。
  */
 const logVisible = computed<boolean>(() => {
-  if (!store.deviceView) return !welcomeVisible.value
+  if (welcomeVisible.value) return false
+  if (!store.deviceView) return true
   return currentOp.value === 'log' && !needCapture.value
 })
 
@@ -50,6 +52,7 @@ const deviceHasLog = computed<boolean>(() =>
 /** 选了「设备日志」工具但这台设备还没有日志：显示「抓一份」的入口。 */
 const needCapture = computed<boolean>(
   () =>
+    !welcomeVisible.value &&
     store.deviceView &&
     !!store.activeSerial &&
     currentOp.value === 'log' &&
@@ -62,6 +65,7 @@ const deviceReady = computed<boolean>(
 
 /** 设备页只在选中非「设备日志」工具时显示；日志工具的内容是共用的日志面板。 */
 function deviceToolVisible(serial: string): boolean {
+  if (welcomeVisible.value) return false
   if (!store.deviceView || store.activeSerial !== serial) return false
   return deviceOp(serial) !== 'log'
 }
@@ -112,7 +116,7 @@ onBeforeUnmount(() => {
 
     <main class="app-main">
       <!-- 设备视图的定位与重连只由 DeviceWorkbenchHead 显示一次，这里不再叠一行 -->
-      <header v-if="!store.deviceView" class="workspace-head">
+      <header v-if="!store.deviceView && !welcomeVisible" class="workspace-head">
         <strong class="workspace-head-title" :title="sourceTitle || headTitle">{{ headTitle }}</strong>
         <div v-if="store.fileInfo" class="workspace-head-meta">
           <span v-if="readableSize">{{ readableSize }}</span>
@@ -145,10 +149,13 @@ onBeforeUnmount(() => {
       -->
       <section class="content-stage">
         <DeviceWorkbenchHead
-          v-if="store.deviceView && store.activeSerial"
+          v-if="store.deviceView && store.activeSerial && !welcomeVisible"
           :serial="store.activeSerial"
         />
-        <DeviceCaptureBar v-show="store.deviceView && logVisible" :serial="store.activeSerial" />
+        <DeviceCaptureBar
+          v-show="store.deviceView && logVisible && !welcomeVisible"
+          :serial="store.activeSerial"
+        />
 
         <WelcomePanel v-if="welcomeVisible" />
 

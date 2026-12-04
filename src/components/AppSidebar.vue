@@ -6,14 +6,13 @@ import {
   closeTab,
   deviceBySerial,
   deviceOp,
-  openDevicePicker,
   openErrorLog,
   openJsonPanel,
   openProxyPanel,
   openUpdatePanel,
-  pickAndLoadFile,
   setDeviceOp,
   showDeviceWorkspace,
+  showNewWorkspace,
   store
 } from '../stores/session'
 import type { SessionTab } from '../stores/session'
@@ -23,12 +22,17 @@ import { DEVICE_OPERATIONS } from './device/operations'
  * 左侧导航：快捷入口 + 工作区。工作区就是「一台设备」或「一个日志文件」，设备下面的
  * 控制 / 日志 / 抓包是这台设备的工具，不是另外的工作区，所以跟着设备一起展开和关闭。
  */
-const newMenuOpen = ref(false)
 const filterOpen = ref(false)
 const workspaceQuery = ref('')
 
 const fileTabs = computed<SessionTab[]>(() => store.tabs.filter((tab) => !tab.info.device))
 const proxyLive = computed<boolean>(() => !!store.proxyServer?.running)
+/** 冷启动没有工作区时，默认面板就是「新建工作区」，按钮也应当是高亮态。 */
+const newPanelActive = computed<boolean>(
+  () =>
+    store.newWorkspaceView ||
+    (!store.deviceView && store.tabs.length === 0 && store.deviceWorkspaces.length === 0)
+)
 
 const updateTitle = computed<string>(() => {
   const found = store.update.available
@@ -65,15 +69,6 @@ function isDeviceActive(serial: string): boolean {
   return store.deviceView && store.activeSerial === serial
 }
 
-function openFile(): void {
-  newMenuOpen.value = false
-  void pickAndLoadFile()
-}
-
-function openDevice(): void {
-  newMenuOpen.value = false
-  openDevicePicker()
-}
 </script>
 
 <template>
@@ -86,18 +81,12 @@ function openDevice(): void {
     <div class="side-new-wrap">
       <button
         class="side-new"
-        :aria-expanded="newMenuOpen"
+        :class="{ on: newPanelActive }"
         title="新建工作区：打开日志文件或连接设备"
-        @click="newMenuOpen = !newMenuOpen"
+        @click="showNewWorkspace"
       >
-        <span aria-hidden="true">＋</span> 新工作区 <span class="side-caret" aria-hidden="true">⌄</span>
+        <span aria-hidden="true">＋</span> 新工作区
       </button>
-      <div v-if="newMenuOpen" class="side-menu">
-        <button :disabled="!!store.importTask" @click="openFile">
-          {{ store.importTask ? '导入中…' : '打开日志文件' }}
-        </button>
-        <button v-if="store.tauriReady" @click="openDevice">连接设备</button>
-      </div>
     </div>
 
     <nav class="side-quick" aria-label="快捷入口">
@@ -149,7 +138,7 @@ function openDevice(): void {
             <circle cx="9" cy="9" r="5" /><path d="m13 13 4 4" stroke-linecap="round" />
           </svg>
         </button>
-        <button class="side-icon-btn" title="新建工作区" aria-label="新建工作区" @click="newMenuOpen = !newMenuOpen">
+        <button class="side-icon-btn" title="新建工作区" aria-label="新建工作区" @click="showNewWorkspace">
           <svg viewBox="0 0 20 20" aria-hidden="true">
             <path d="M10 4v12M4 10h12" stroke-linecap="round" />
           </svg>
@@ -231,19 +220,6 @@ function openDevice(): void {
         </button>
         <button class="side-workspace-close" title="关闭工作区" aria-label="关闭工作区" @click="closeTab(tab.id)">×</button>
       </div>
-
-      <button
-        v-if="!store.deviceWorkspaces.length && !fileTabs.length && !workspaceQuery.trim()"
-        class="side-workspace side-default"
-        title="打开一份日志，创建第一个工作区"
-        @click="openFile"
-      >
-        <svg viewBox="0 0 20 20" aria-hidden="true">
-          <rect x="3.5" y="4.5" width="13" height="11" rx="2" />
-          <path d="M3.5 8h13" />
-        </svg>
-        <span>默认工作区</span>
-      </button>
 
       <p v-if="noMatches" class="side-empty">没有匹配的工作区</p>
     </div>

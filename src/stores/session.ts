@@ -229,6 +229,11 @@ export interface AppState {
   /** `true` while a device workspace is visible; the log area is hidden but stays mounted. */
   deviceView: boolean
   /**
+   * 「新建工作区」面板。客户端冷启动（没有工作区）时默认显示的就是它，左侧「新工作区」
+   * 按钮也切到同一个面板；打开文件 / 连接设备 / 点选任一工作区后自动关闭。
+   */
+  newWorkspaceView: boolean
+  /**
    * 每台设备当前选中的工具（设备控制 / 设备日志 / 网络请求）。放在全局是因为它有两个读者：左侧工具栏显示
    * 哪个图标亮着，内容区决定显示日志面板还是工具自己的页面。
    */
@@ -313,6 +318,7 @@ export const store = reactive<AppState>({
   activeSerial: '',
   deviceWorkspaces: [],
   deviceView: false,
+  newWorkspaceView: false,
   deviceOps: {},
   devicePicker: false,
   jsonPanel: { open: false, text: '', label: '' },
@@ -685,6 +691,8 @@ export function activateTab(id: string): void {
   const target = store.tabs.find((tab) => tab.id === id) ?? null
   if (!target) return
   followTabOwner(target)
+  // 点选已经打开的工作区也要退出「新建工作区」面板，所以在 early return 之前清。
+  store.newWorkspaceView = false
   if (id === store.activeId) return
 
   snapshotActive()
@@ -955,6 +963,11 @@ export async function reconnectDevice(serial: string): Promise<boolean> {
  * One workspace per device, like one tab per log file. Picking a device that already has a
  * workspace focuses it instead of opening a duplicate.
  */
+/** 切到「新建工作区」面板：与客户端冷启动时的默认面板是同一个。 */
+export function showNewWorkspace(): void {
+  store.newWorkspaceView = true
+}
+
 export function openDeviceWorkspace(serial: string): void {
   if (!serial) return
   if (!store.deviceWorkspaces.includes(serial)) {
@@ -967,6 +980,7 @@ export function openDeviceWorkspace(serial: string): void {
 /** Switch to an already open device workspace. */
 export function showDeviceWorkspace(serial: string): void {
   if (!store.deviceWorkspaces.includes(serial)) return
+  store.newWorkspaceView = false
   store.activeSerial = serial
   store.deviceView = true
   if (deviceOp(serial) === 'log') focusDeviceLog(serial)
@@ -992,6 +1006,7 @@ function focusDeviceLog(serial: string): void {
 export function setDeviceOp(serial: string, op: DeviceOpId): void {
   store.deviceOps[serial] = op
   if (!store.deviceWorkspaces.includes(serial)) return
+  store.newWorkspaceView = false
   store.activeSerial = serial
   store.deviceView = true
   if (op === 'log') focusDeviceLog(serial)
