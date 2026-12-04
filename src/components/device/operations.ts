@@ -19,5 +19,10 @@ export const DEVICE_OPERATIONS: DeviceOperation[] = [
     label: '抓日志',
     hint: '实时跟随 adb logcat，日志成为这台设备的子标签'
   },
-  { id: 'network', label: '抓包', hint: 'H5 / 原生接口采集，或导入 HAR' }
+  { id: 'network', label: '抓包', hint: 'H5 / 原生接口采集，或导入 HAR' },
+  {
+    id: 'control',
+    label: '设备控制',
+    hint: '设备信息、应用管理、文件传输与 adb shell 终端'
+  }
 ]

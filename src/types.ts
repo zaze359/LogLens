@@ -129,6 +129,42 @@ export interface AdbDevice {
   transportId: string
 }
 
+/** 一次 adb 调用的输出。shell 的提示常写在 stderr，不能和 stdout 混为一谈。 */
+export interface AdbExecOutput {
+  stdout: string
+  stderr: string
+  exitCode: number
+  elapsedMs: number
+}
+
+/** 设备目录条目。kind: `d` 目录 / `f` 文件 / `l` 符号链接。 */
+export interface DeviceFile {
+  name: string
+  path: string
+  kind: string
+  size: number
+}
+
+export interface InstalledApp {
+  package: string
+  version: string
+  system: boolean
+}
+
+export interface DeviceProp {
+  key: string
+  value: string
+}
+
+/** 设备概览：属性 + 存储 / 内存 / 电池 / 屏幕的原始输出。 */
+export interface DeviceOverview {
+  props: DeviceProp[]
+  storage: string
+  memory: string
+  battery: string
+  display: string
+}
+
 /**
  * 设备抓取参数。只有一种模式：持续跟随的实时流。
  * `adb logcat` 启动时本身会先回放设备现有缓冲区，所以「已经发生的问题」也看得到。

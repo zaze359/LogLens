@@ -3,11 +3,15 @@ import { listen } from '@tauri-apps/api/event'
 import { reportClientError } from './error-report'
 import type {
   AdbDevice,
+  AdbExecOutput,
   AdbStatus,
   BuiltinCaStatus,
   DeviceCaptureOptions,
+  DeviceFile,
+  DeviceOverview,
   ErrorRecord,
   FileInfo,
+  InstalledApp,
   FilterSpec,
   OpenProgress,
   QueryResult,
@@ -82,6 +86,30 @@ export const ipc = {
 
   adbStatus: () => call<AdbStatus>('adb_status'),
   listAdbDevices: () => call<AdbDevice[]>('list_adb_devices'),
+
+  // --- 设备控制 ---
+  /** 任意 adb 子命令；args 不含 `-s <serial>`，后端统一绑定设备。 */
+  adbExec: (serial: string, args: string[], timeoutMs = 0) =>
+    call<AdbExecOutput>('adb_exec', { serial, args: plain(args), timeoutMs }),
+  /** 终端命令行：后端按 shell 风格分词，不经本地 shell。 */
+  adbRunLine: (serial: string, line: string, timeoutMs = 0) =>
+    call<AdbExecOutput>('adb_run_line', { serial, line, timeoutMs }),
+  /** 设备 shell 命令，整串交给设备的 shell 解析。 */
+  adbShell: (serial: string, command: string, timeoutMs = 0) =>
+    call<AdbExecOutput>('adb_shell', { serial, command, timeoutMs }),
+  adbListDir: (serial: string, path: string) =>
+    call<DeviceFile[]>('adb_list_dir', { serial, path }),
+  adbListApps: (serial: string, includeSystem: boolean) =>
+    call<InstalledApp[]>('adb_list_apps', { serial, includeSystem }),
+  adbAppVersion: (serial: string, packageName: string) =>
+    call<string>('adb_app_version', { serial, package: packageName }),
+  adbPush: (serial: string, local: string, remote: string, timeoutMs = 0) =>
+    call<AdbExecOutput>('adb_push', { serial, local, remote, timeoutMs }),
+  adbPull: (serial: string, remote: string, local: string, timeoutMs = 0) =>
+    call<AdbExecOutput>('adb_pull', { serial, remote, local, timeoutMs }),
+  adbDeviceOverview: (serial: string) =>
+    call<DeviceOverview>('adb_device_overview', { serial }),
+
   startDeviceStream: (options: DeviceCaptureOptions) =>
     call<FileInfo>('start_device_stream', { options: plain(options) }),
   pollDeviceStream: (sessionId: string) =>

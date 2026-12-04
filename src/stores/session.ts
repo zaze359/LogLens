@@ -65,7 +65,7 @@ export interface DeviceStreamInfo {
  * 设备下能做的事。加一项功能 = 这里加一个值、`operations.ts` 加一条、`DevicePage` 加一个
  * `v-show` 区块。
  */
-export type DeviceOpId = 'log' | 'network'
+export type DeviceOpId = 'log' | 'network' | 'control'
 
 /**
  * One open log source. Each tab owns a backend session (same id) plus its own view state,

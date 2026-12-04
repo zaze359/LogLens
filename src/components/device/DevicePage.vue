@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { deviceBySerial, registerDeviceCleanup, store } from '../../stores/session'
+import DeviceControlTab from './DeviceControlTab.vue'
 import NetworkCaptureTab from './NetworkCaptureTab.vue'
 
 /**
@@ -16,6 +17,7 @@ const props = defineProps<{ serial: string }>()
 
 const networkTab = ref<InstanceType<typeof NetworkCaptureTab> | null>(null)
 const connected = computed(() => !!deviceBySerial(props.serial))
+const currentOp = computed(() => store.deviceOps[props.serial] ?? 'log')
 /** 采集是否在跑。adb 断开后它仍可能为 true —— 代理还在设备上生效，采集照常继续。 */
 const capturing = computed(() => !!networkTab.value?.isCapturing)
 
@@ -44,7 +46,7 @@ onBeforeUnmount(() => {
       <!-- adb 断开 ≠ 抓包失效：已下发到设备的代理仍然生效，内存里的采集会话也还在轮询。
            所以这里只提示"不能再开始/停止"，绝不把仍在工作的采集面板换成一纸"不可用"。
            面板保持挂载，采集状态和会话 id 才不会丢。 -->
-      <p v-if="!connected" class="empty-hint warn">
+      <p v-if="!connected && currentOp === 'network'" class="empty-hint warn">
         <template v-if="capturing">
           adb 连接已断开。设备代理仍在生效，抓包会继续进行；但清空代理需要 adb，请重新连接设备以恢复设备网络。
         </template>
@@ -54,9 +56,16 @@ onBeforeUnmount(() => {
       </p>
       <NetworkCaptureTab
         ref="networkTab"
+        v-show="currentOp === 'network'"
         :serial="serial"
         :connected="connected"
-        :active="(store.deviceOps[serial] ?? 'log') === 'network'"
+        :active="currentOp === 'network'"
+      />
+      <DeviceControlTab
+        v-show="currentOp === 'control'"
+        :serial="serial"
+        :connected="connected"
+        :active="currentOp === 'control'"
       />
     </div>
   </section>

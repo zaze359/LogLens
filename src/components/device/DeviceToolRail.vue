@@ -36,6 +36,11 @@ const current = computed<string>(() => store.deviceOps[props.serial] ?? 'log')
         <circle cx="10" cy="10" r="6.6" />
         <path d="M3.6 10h12.8M10 3.4c2 2 2 11.2 0 13.2M10 3.4c-2 2-2 11.2 0 13.2" />
       </svg>
+      <!-- 设备控制：手机轮廓 + 小终端光标 -->
+      <svg v-else-if="op.id === 'control'" viewBox="0 0 20 20" aria-hidden="true">
+        <rect x="5.5" y="2.5" width="9" height="15" rx="2" />
+        <path d="M8.5 5h3M8 14l1.8-1.8L8 10.4M11.5 14h1.5" />
+      </svg>
       <!-- 未知工具：留一个占位方框，不静默漏掉 -->
       <svg v-else viewBox="0 0 20 20" aria-hidden="true">
         <rect x="4" y="4" width="12" height="12" rx="2.5" />

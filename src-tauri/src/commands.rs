@@ -945,6 +945,181 @@ fn require_adb() -> Result<std::path::PathBuf, String> {
     adb::locate().ok_or_else(|| adb::NOT_FOUND.to_string())
 }
 
+// ---------------------------------------------------------------------------
+// 设备控制：所有 adb 能力的入口
+// ---------------------------------------------------------------------------
+
+/// 控制命令默认 / 上限超时。安装或传输大文件时界面会传更大的值。
+const ADB_EXEC_DEFAULT_MS: u64 = 15_000;
+const ADB_EXEC_MAX_MS: u64 = 600_000;
+
+fn exec_timeout(timeout_ms: u64) -> Duration {
+    if timeout_ms == 0 {
+        Duration::from_millis(ADB_EXEC_DEFAULT_MS)
+    } else {
+        Duration::from_millis(timeout_ms.clamp(1_000, ADB_EXEC_MAX_MS))
+    }
+}
+
+fn control_serial(serial: &str) -> Result<String, String> {
+    let serial = serial.trim();
+    if serial.is_empty() {
+        return Err("未指定设备，请先在设备栏连接".to_string());
+    }
+    Ok(serial.to_string())
+}
+
+fn require_success(action: &str, output: &adb::AdbExecOutput) -> Result<(), String> {
+    if output.exit_code == 0 {
+        return Ok(());
+    }
+    let detail = output
+        .stderr
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("退出码 {}", output.exit_code));
+    Err(format!("{action}失败: {detail}"))
+}
+
+/// 执行任意 adb 子命令。`args` 不含 `-s <serial>`，后端统一绑定设备，避免参数漏写
+/// serial 时跑到另一台手机上。
+#[tauri::command]
+pub fn adb_exec(
+    serial: String,
+    args: Vec<String>,
+    timeout_ms: u64,
+) -> Result<adb::AdbExecOutput, String> {
+    let adb_path = require_adb()?;
+    let serial = control_serial(&serial)?;
+    if args.is_empty() {
+        return Err("命令为空".to_string());
+    }
+    adb::exec(
+        &adb_path,
+        &adb::control_args(&serial, &args),
+        exec_timeout(timeout_ms),
+    )
+}
+
+/// 终端里输入的一整行 adb 参数。分词在后端做，本地 shell 不参与——用户输入的
+/// `;` / `$()` 只是普通字符，不会在电脑上被执行。
+#[tauri::command]
+pub fn adb_run_line(
+    serial: String,
+    line: String,
+    timeout_ms: u64,
+) -> Result<adb::AdbExecOutput, String> {
+    let args = adb::split_command_line(line.trim());
+    adb_exec(serial, args, timeout_ms)
+}
+
+/// 在设备上执行 shell 命令。整串作为一条参数交给 adb，由设备的 shell 解析，
+/// 本地 shell 不参与——`;` / `$()` 不会在电脑上被执行。
+#[tauri::command]
+pub fn adb_shell(
+    serial: String,
+    command: String,
+    timeout_ms: u64,
+) -> Result<adb::AdbExecOutput, String> {
+    let adb_path = require_adb()?;
+    let serial = control_serial(&serial)?;
+    let command = command.trim();
+    if command.is_empty() {
+        return Err("命令为空".to_string());
+    }
+    adb::exec(
+        &adb_path,
+        &adb::control_shell_args(&serial, command),
+        exec_timeout(timeout_ms),
+    )
+}
+
+/// 列出设备目录。路径为空表示根目录。
+#[tauri::command]
+pub fn adb_list_dir(serial: String, path: String) -> Result<Vec<adb::DeviceFile>, String> {
+    let adb_path = require_adb()?;
+    let serial = control_serial(&serial)?;
+    adb::list_dir(&adb_path, &serial, path.trim())
+}
+
+/// 列出已安装应用。`include_system=true` 时含系统应用。
+#[tauri::command]
+pub fn adb_list_apps(serial: String, include_system: bool) -> Result<Vec<adb::InstalledApp>, String> {
+    let adb_path = require_adb()?;
+    let serial = control_serial(&serial)?;
+    adb::list_apps(&adb_path, &serial, include_system)
+}
+
+/// 读取单个应用的版本名（应用列表按需查询，避免一次跑上百次 dumpsys）。
+#[tauri::command]
+pub fn adb_app_version(serial: String, package: String) -> Result<String, String> {
+    let adb_path = require_adb()?;
+    let serial = control_serial(&serial)?;
+    let package = package.trim();
+    if package.is_empty() {
+        return Err("包名为空".to_string());
+    }
+    let output = adb::exec(
+        &adb_path,
+        &adb::control_shell_args(&serial, &format!("dumpsys package {}", adb::shell_quote(package))),
+        exec_timeout(0),
+    )?;
+    Ok(adb::parse_version_name(&output.stdout))
+}
+
+/// 推送本地文件到设备。本地路径由文件选择对话框给出，这里只做存在性校验。
+#[tauri::command]
+pub fn adb_push(
+    serial: String,
+    local: String,
+    remote: String,
+    timeout_ms: u64,
+) -> Result<adb::AdbExecOutput, String> {
+    let adb_path = require_adb()?;
+    let serial = control_serial(&serial)?;
+    let local = local.trim();
+    if local.is_empty() || remote.trim().is_empty() {
+        return Err("请选择本地文件并填写设备目标路径".to_string());
+    }
+    if !Path::new(local).is_file() {
+        return Err("本地文件不存在或不是文件".to_string());
+    }
+    let args = adb::control_args(&serial, &["push".to_string(), local.to_string(), remote.trim().to_string()]);
+    let output = adb::exec(&adb_path, &args, exec_timeout(timeout_ms))?;
+    require_success("推送文件", &output)?;
+    Ok(output)
+}
+
+/// 从设备拉取文件到本地。目标目录必须已存在。
+#[tauri::command]
+pub fn adb_pull(
+    serial: String,
+    remote: String,
+    local: String,
+    timeout_ms: u64,
+) -> Result<adb::AdbExecOutput, String> {
+    let adb_path = require_adb()?;
+    let serial = control_serial(&serial)?;
+    let remote = remote.trim();
+    if remote.is_empty() || local.trim().is_empty() {
+        return Err("请填写设备文件路径并选择本地保存位置".to_string());
+    }
+    let args = adb::control_args(&serial, &["pull".to_string(), remote.to_string(), local.trim().to_string()]);
+    let output = adb::exec(&adb_path, &args, exec_timeout(timeout_ms))?;
+    require_success("拉取文件", &output)?;
+    Ok(output)
+}
+
+/// 设备概览：属性 / 存储 / 内存 / 电池 / 屏幕，一次取回。
+#[tauri::command]
+pub fn adb_device_overview(serial: String) -> Result<adb::DeviceOverview, String> {
+    let adb_path = require_adb()?;
+    let serial = control_serial(&serial)?;
+    adb::device_overview(&adb_path, &serial)
+}
+
 fn network_info(id: &str, session: &NetworkSession) -> NetworkSessionInfo {
     NetworkSessionInfo {
         id: id.to_string(),

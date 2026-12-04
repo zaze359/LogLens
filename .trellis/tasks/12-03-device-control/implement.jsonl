@@ -1,0 +1,6 @@
+{"file": ".trellis/spec/frontend/index.md", "reason": "前端技术栈与 IPC 边界约定"}
+{"file": ".trellis/spec/frontend/component-guidelines.md", "reason": "SFC 结构、v-show 常驻、禁止组件内 style"}
+{"file": ".trellis/spec/frontend/type-safety.md", "reason": "Rust/TS wire 类型镜像与 plain() 规则"}
+{"file": ".trellis/spec/backend/index.md", "reason": "后端命令注册与模块职责"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "进程超时、输出上限与测试要求"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "中文 Err(String) 与 stderr 优先"}
