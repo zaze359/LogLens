@@ -129,7 +129,7 @@ function isOpen(serial: string): boolean {
 
       <div class="modal-foot">
         <span class="empty-hint" style="margin-right: auto">
-          选择后会在标签条里新建一个设备工作区，抓日志 / 抓包都在里面
+          选择后会在标签条里新建一个设备工作区，设备控制 / 设备日志 / 网络请求都在里面
         </span>
         <button class="btn btn-sm" @click="closeDevicePicker">关闭</button>
       </div>

@@ -165,6 +165,38 @@ export interface DeviceOverview {
   display: string
 }
 
+/** dumpsys activity 里的一条 ActivityRecord。`component` 形如 `com.foo/.MainActivity`。 */
+export interface ActivityRecordInfo {
+  component: string
+  package: string
+  taskId: string
+}
+
+/** 一个任务栈，activities 按栈顶 → 栈底排列。 */
+export interface ActivityTask {
+  id: string
+  package: string
+  display: string
+  activities: ActivityRecordInfo[]
+  resumed: boolean
+}
+
+/** `dumpsys activity activities` 的结构化结果，raw 为设备原始输出。 */
+export interface ActivityDump {
+  foreground: ActivityRecordInfo
+  tasks: ActivityTask[]
+  warning: string
+  raw: string
+}
+
+/** `adb exec-out screencap -p` 的结果。data 是不带 `data:image/png;base64,` 前缀的 base64。 */
+export interface DeviceScreenshot {
+  data: string
+  width: number
+  height: number
+  bytes: number
+}
+
 /**
  * 设备抓取参数。只有一种模式：持续跟随的实时流。
  * `adb logcat` 启动时本身会先回放设备现有缓冲区，所以「已经发生的问题」也看得到。

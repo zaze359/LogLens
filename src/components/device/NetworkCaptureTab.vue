@@ -61,6 +61,8 @@ const requestHeadersOpen = ref(true)
 const responseHeadersOpen = ref(false)
 const curlCopied = ref(false)
 let curlTimer: ReturnType<typeof setTimeout> | null = null
+const urlCopied = ref(false)
+let urlTimer: ReturnType<typeof setTimeout> | null = null
 /** 正文复制按钮的短暂反馈：'request' | 'response' | ''。 */
 const bodyCopied = ref('')
 let bodyTimer: ReturnType<typeof setTimeout> | null = null
@@ -985,6 +987,20 @@ async function restoreProxy(): Promise<void> {
   }
 }
 
+/** 完整 URL 单独复制：详情里的 URL 会换行，选起来费劲，一键拿原文。 */
+async function copyUrl(): Promise<void> {
+  const text = selected.value?.url
+  if (!text) return
+  try {
+    await navigator.clipboard.writeText(text)
+    urlCopied.value = true
+    if (urlTimer) clearTimeout(urlTimer)
+    urlTimer = setTimeout(() => (urlCopied.value = false), 1600)
+  } catch {
+    error.value = '复制失败，请手动选中 URL'
+  }
+}
+
 async function copyCurl(): Promise<void> {
   const text = curlText.value
   if (!text) return
@@ -1042,7 +1058,7 @@ watch(
   () => [props.serial, props.active, props.connected] as const,
   async ([serial, active, connected], previous) => {
     if (!active) return
-    // 切到抓包工具时确认代理与内建 CA 状态：两者都可能在别处刚变化。
+    // 切到网络请求工具时确认代理与内建 CA 状态：两者都可能在别处刚变化。
     void refreshProxyServer()
     void refreshCa()
     if (!serial) {
@@ -1073,6 +1089,7 @@ watch(
 onBeforeUnmount(() => {
   stopPolling()
   if (curlTimer) clearTimeout(curlTimer)
+  if (urlTimer) clearTimeout(urlTimer)
   if (bodyTimer) clearTimeout(bodyTimer)
   // The component can be unmounted without going through shutdown() (window close,
   // store reset). Best effort only: an IPC may not get out while the webview is
@@ -1374,16 +1391,16 @@ defineExpose({ shutdown, isCapturing: running })
 
         <!-- 请求列表：H5 + 原生按时间合并；点行在右侧面板看全文，不在行下展开 -->
         <div ref="tableWrap" class="net-table-wrap" @scroll="onTableScroll">
-          <table class="net-table">
+          <table class="net-table net-table-capture">
             <thead>
               <tr>
-                <th style="width: 96px">时间</th>
-                <th style="width: 48px">来源</th>
-                <th style="width: 62px">方法</th>
+                <th style="width: 88px">时间</th>
+                <th style="width: 44px">来源</th>
+                <th style="width: 56px">方法</th>
                 <th>URL</th>
-                <th style="width: 190px">状态</th>
-                <th style="width: 76px">耗时</th>
-                <th style="width: 80px">大小</th>
+                <th style="width: 150px">状态</th>
+                <th style="width: 66px">耗时</th>
+                <th style="width: 68px">大小</th>
               </tr>
             </thead>
             <tbody>
@@ -1402,7 +1419,7 @@ defineExpose({ shutdown, isCapturing: running })
                 <td class="mono">{{ row.timeKey || row.startedAt || '—' }}</td>
                 <td><span class="net-source" :class="row.source">{{ sourceLabel(row) }}</span></td>
                 <td class="mono">{{ row.method }}</td>
-                <td class="mono net-url" :title="row.url">{{ row.url }}</td>
+                <td class="mono"><span class="net-url" :title="row.url">{{ row.url }}</span></td>
                 <td class="mono" :class="statusClass(row)">
                   <span class="net-status-text" :title="statusText(row)">{{ statusText(row) }}</span>
                 </td>
@@ -1457,6 +1474,14 @@ defineExpose({ shutdown, isCapturing: running })
         <span class="mono" :class="statusClass(selected)">{{ statusText(selected) }}</span>
         <div class="spacer" />
         <button
+          class="btn btn-ghost btn-sm"
+          :class="{ copied: urlCopied }"
+          title="复制完整 URL"
+          @click="copyUrl"
+        >
+          {{ urlCopied ? '已复制' : '复制 URL' }}
+        </button>
+        <button
           v-if="curlText"
           class="btn btn-ghost btn-sm"
           :class="{ copied: curlCopied }"
@@ -1473,7 +1498,7 @@ defineExpose({ shutdown, isCapturing: running })
         >×</button>
       </div>
       <div class="net-drawer-body">
-        <p class="net-drawer-url mono">{{ selected.url }}</p>
+        <p class="net-drawer-url mono" :title="selected.url">{{ selected.url }}</p>
         <dl class="kv">
           <dt>来源</dt><dd>{{ sourceLabel(selected) }}</dd>
           <dt>开始</dt><dd class="mono">{{ selected.timeKey || selected.startedAt || '—' }}</dd>

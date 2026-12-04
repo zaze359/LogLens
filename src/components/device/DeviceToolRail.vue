@@ -1,19 +1,19 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { setDeviceOp, store } from '../../stores/session'
+import { deviceOp, setDeviceOp } from '../../stores/session'
 import { DEVICE_OPERATIONS } from './operations'
 
 /**
  * 设备工作区左边那条工具栏 —— 一台设备能做的事都在这儿，点图标切，右侧看内容。
  *
- * 日志、抓包不是「另一个工作区」，而是这台设备的工具：所以它们不进标签条（标签条上是
+ * 设备日志、网络请求不是「另一个工作区」，而是这台设备的工具：所以它们不进标签条（标签条上是
  * 工作区），关掉设备时它们一起消失，也不存在「设备已经没了、日志标签还挂着」的状态。
  *
  * 加工具 = `operations.ts` 加一条 + 这里加一个图标。
  */
 const props = defineProps<{ serial: string }>()
 
-const current = computed<string>(() => store.deviceOps[props.serial] ?? 'log')
+const current = computed<string>(() => deviceOp(props.serial))
 </script>
 
 <template>
@@ -45,6 +45,7 @@ const current = computed<string>(() => store.deviceOps[props.serial] ?? 'log')
       <svg v-else viewBox="0 0 20 20" aria-hidden="true">
         <rect x="4" y="4" width="12" height="12" rx="2.5" />
       </svg>
+      <span class="tool-label">{{ op.label }}</span>
     </button>
   </nav>
 </template>

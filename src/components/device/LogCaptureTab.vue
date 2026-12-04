@@ -39,7 +39,7 @@ const BUFFERS = [
 ]
 
 /**
- * The capture itself is a log session shown by the shared log panel (the device's「日志」tool)
+ * The capture itself is a log session shown by the shared log panel (the device's「设备日志」tool)
  * — this card only starts it. Knowing whether one is already running lets it say so instead
  * of offering a second `adb logcat` the store would reject anyway.
  */
@@ -77,14 +77,14 @@ async function start(): Promise<void> {
     <p v-if="liveTab" class="live-note">
       <span class="live-dot" />
       <span>
-        正在这台设备的「日志」工具里实时抓取。要停止就点顶栏的「停止实时抓取」，停完再回到这里
+        正在这台设备的「设备日志」工具里实时抓取。要停止就点顶栏的「停止实时抓取」，停完再回到这里
         可以改缓冲区重新开始。
       </span>
     </p>
     <p v-else class="live-note">
       <span class="live-dot" />
       <span>
-        开始后日志会显示在这台设备的「日志」工具里；切到「抓包」再切回来它会继续接收。
+        开始后日志会显示在这台设备的「设备日志」工具里；切到「网络请求」再切回来它会继续接收。
         启动瞬间会先显示设备缓冲区里已有的日志，所以「刚刚发生的问题」也看得到。
       </span>
     </p>

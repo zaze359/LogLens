@@ -16,13 +16,13 @@ import ErrorLogPanel from './components/ErrorLogPanel.vue'
 import JsonFormatPanel from './components/JsonFormatPanel.vue'
 import ProxyServerPanel from './components/ProxyServerPanel.vue'
 import UpdatePanel from './components/UpdatePanel.vue'
-import { init, loadFile, store } from './stores/session'
+import { deviceOp, init, loadFile, store } from './stores/session'
 
 let unlistenDrop: (() => void) | null = null
 
 /** 当前设备里选中的工具；不在设备工作区时为空。 */
 const currentOp = computed<string>(() =>
-  store.deviceView && store.activeSerial ? store.deviceOps[store.activeSerial] ?? 'log' : ''
+  store.deviceView && store.activeSerial ? deviceOp(store.activeSerial) : ''
 )
 
 /**
@@ -38,7 +38,7 @@ const welcomeVisible = computed<boolean>(
 
 /**
  * 日志面板什么时候可见：本地文件工作区一直在看它（除了入口页）；设备工作区里只有选中
- * 「日志」工具、且这台设备已经有日志时看它。隐藏时只是 `v-show`，实时流与滚动位置都留着。
+ * 「设备日志」工具、且这台设备已经有日志时看它。隐藏时只是 `v-show`，实时流与滚动位置都留着。
  */
 const logVisible = computed<boolean>(() => {
   if (!store.deviceView) return !welcomeVisible.value
@@ -49,7 +49,7 @@ const deviceHasLog = computed<boolean>(() =>
   store.tabs.some((tab) => tab.info.device === store.activeSerial)
 )
 
-/** 选了「日志」工具但这台设备还没有日志：显示「抓一份」的入口。 */
+/** 选了「设备日志」工具但这台设备还没有日志：显示「抓一份」的入口。 */
 const needCapture = computed<boolean>(
   () =>
     store.deviceView &&
@@ -62,10 +62,10 @@ const deviceReady = computed<boolean>(
   () => store.devices.find((d) => d.serial === store.activeSerial)?.state === 'device'
 )
 
-/** 设备页只在选中非「日志」工具时显示；日志工具的内容是共用的日志面板。 */
+/** 设备页只在选中非「设备日志」工具时显示；日志工具的内容是共用的日志面板。 */
 function deviceToolVisible(serial: string): boolean {
   if (!store.deviceView || store.activeSerial !== serial) return false
-  return (store.deviceOps[serial] ?? 'log') !== 'log'
+  return deviceOp(serial) !== 'log'
 }
 
 onMounted(async () => {
@@ -104,7 +104,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!--
-      工作区内容。设备工作区左边多一条工具栏：日志 / 抓包都是这台设备的工具，不是另一个
+      工作区内容。设备工作区左边多一条工具栏：设备控制 / 设备日志 / 网络请求都是这台设备的工具，不是另一个
       并列的工作区，所以关掉设备时它们一起关闭。
     -->
     <div class="app-body">
@@ -120,7 +120,7 @@ onBeforeUnmount(() => {
           :serial="store.activeSerial"
         />
 
-        <!-- 采集状态条：抓取是这台设备的事，状态和停止入口都留在「日志」工具里 -->
+        <!-- 采集状态条：抓取是这台设备的事，状态和停止入口都留在「设备日志」工具里 -->
         <DeviceCaptureBar v-show="store.deviceView && logVisible" :serial="store.activeSerial" />
 
         <!-- 冷启动 / 关掉所有工作区：先给入口页；日志面板继续挂载，只是隐藏 -->

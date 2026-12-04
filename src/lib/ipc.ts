@@ -2,6 +2,7 @@ import { invoke as rawInvoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { reportClientError } from './error-report'
 import type {
+  ActivityDump,
   AdbDevice,
   AdbExecOutput,
   AdbStatus,
@@ -9,6 +10,7 @@ import type {
   DeviceCaptureOptions,
   DeviceFile,
   DeviceOverview,
+  DeviceScreenshot,
   ErrorRecord,
   FileInfo,
   InstalledApp,
@@ -109,6 +111,14 @@ export const ipc = {
     call<AdbExecOutput>('adb_pull', { serial, remote, local, timeoutMs }),
   adbDeviceOverview: (serial: string) =>
     call<DeviceOverview>('adb_device_overview', { serial }),
+  /** dumpsys activity activities：前台页面 + 任务栈，后端解析后返回。 */
+  adbActivityDump: (serial: string) =>
+    call<ActivityDump>('adb_activity_dump', { serial }),
+  /** 设备截图：PNG 原始字节经 base64 回传，直接展示在面板里。 */
+  adbScreenshot: (serial: string) =>
+    call<DeviceScreenshot>('adb_screenshot', { serial }),
+  saveScreenshot: (path: string, data: string) =>
+    call<void>('save_screenshot', { path, data }),
 
   startDeviceStream: (options: DeviceCaptureOptions) =>
     call<FileInfo>('start_device_stream', { options: plain(options) }),

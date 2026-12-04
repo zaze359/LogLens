@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { deviceBySerial, registerDeviceCleanup, store } from '../../stores/session'
+import { deviceBySerial, deviceOp, registerDeviceCleanup } from '../../stores/session'
 import DeviceControlTab from './DeviceControlTab.vue'
 import NetworkCaptureTab from './NetworkCaptureTab.vue'
 
 /**
- * 抓包工具的内容区 —— 这里只有这一件事的状态与开关；设备连没连上、怎么重连属于设备层
+ * 网络请求工具的内容区 —— 这里只有这一件事的状态与开关；设备连没连上、怎么重连属于设备层
  * (`DeviceWorkbenchHead.vue`)，两个工具共用那一个头部，不在这里重复。
  *
  * 切工具不卸载（`v-show`），正在跑的采集不会中断。
@@ -17,7 +17,7 @@ const props = defineProps<{ serial: string }>()
 
 const networkTab = ref<InstanceType<typeof NetworkCaptureTab> | null>(null)
 const connected = computed(() => !!deviceBySerial(props.serial))
-const currentOp = computed(() => store.deviceOps[props.serial] ?? 'log')
+const currentOp = computed(() => deviceOp(props.serial))
 /** 采集是否在跑。adb 断开后它仍可能为 true —— 代理还在设备上生效，采集照常继续。 */
 const capturing = computed(() => !!networkTab.value?.isCapturing)
 

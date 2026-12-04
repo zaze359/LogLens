@@ -35,7 +35,7 @@ const fileTabs = computed<SessionTab[]>(() => store.tabs.filter((tab) => !tab.in
     >
       <button
         class="tab-main"
-        :title="`设备工作区：${deviceBySerial(serial)?.model || serial}（日志 / 抓包都是它的工具）`"
+        :title="`设备工作区：${deviceBySerial(serial)?.model || serial}（设备控制 / 设备日志 / 网络请求都是它的工具）`"
         @click="showDeviceWorkspace(serial)"
       >
         <span class="device-tab-icon">▣</span>

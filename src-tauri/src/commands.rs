@@ -1,6 +1,7 @@
 //! Tauri IPC commands. All file IO happens here in Rust, so no filesystem plugin scope
 //! has to be configured for arbitrary user-selected log files.
 
+use base64::Engine as _;
 use crate::adb;
 use crate::builtin;
 use crate::config_store::{self, RulesView};
@@ -1118,6 +1119,38 @@ pub fn adb_device_overview(serial: String) -> Result<adb::DeviceOverview, String
     let adb_path = require_adb()?;
     let serial = control_serial(&serial)?;
     adb::device_overview(&adb_path, &serial)
+}
+
+/// 前台 Activity 与任务栈：一次 dumpsys，后端解析成结构化数据。
+#[tauri::command]
+pub fn adb_activity_dump(serial: String) -> Result<adb::ActivityDump, String> {
+    let adb_path = require_adb()?;
+    let serial = control_serial(&serial)?;
+    adb::activity_dump(&adb_path, &serial)
+}
+
+/// 截取设备屏幕。data 是 base64 PNG，界面直接内嵌显示，不再让用户去设备上找文件。
+#[tauri::command]
+pub fn adb_screenshot(serial: String) -> Result<adb::DeviceScreenshot, String> {
+    let adb_path = require_adb()?;
+    let serial = control_serial(&serial)?;
+    adb::screenshot(&adb_path, &serial)
+}
+
+/// 把界面上的截图存到本地。路径来自文件对话框，内容只接受 PNG，避免被写成任意文件类型。
+#[tauri::command]
+pub fn save_screenshot(path: String, data: String) -> Result<(), String> {
+    let path = path.trim();
+    if path.is_empty() {
+        return Err("请选择保存位置".to_string());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data.as_bytes())
+        .map_err(|e| format!("截图数据损坏: {e}"))?;
+    if !bytes.starts_with(adb::PNG_SIGNATURE) {
+        return Err("截图数据不是 PNG，已拒绝保存".to_string());
+    }
+    fs::write(path, bytes).map_err(|e| format!("保存截图失败: {e}"))
 }
 
 fn network_info(id: &str, session: &NetworkSession) -> NetworkSessionInfo {

@@ -67,6 +67,9 @@ export interface DeviceStreamInfo {
  */
 export type DeviceOpId = 'log' | 'network' | 'control'
 
+/** 新设备工作区的落点：先看设备信息，设备日志由用户主动选。 */
+export const DEFAULT_DEVICE_OP: DeviceOpId = 'control'
+
 /**
  * One open log source. Each tab owns a backend session (same id) plus its own view state,
  * so switching tabs never mixes two logs' filters, scroll positions or live captures.
@@ -226,7 +229,7 @@ export interface AppState {
   /** `true` while a device workspace is visible; the log area is hidden but stays mounted. */
   deviceView: boolean
   /**
-   * 每台设备当前选中的工具（日志 / 抓包…）。放在全局是因为它有两个读者：左侧工具栏显示
+   * 每台设备当前选中的工具（设备控制 / 设备日志 / 网络请求）。放在全局是因为它有两个读者：左侧工具栏显示
    * 哪个图标亮着，内容区决定显示日志面板还是工具自己的页面。
    */
   deviceOps: Record<string, DeviceOpId>
@@ -322,6 +325,12 @@ export const store = reactive<AppState>({
   errorLogPath: '',
   errorLogUnread: 0
 })
+
+/** 没有显式选过工具的工作区也按新默认值走，避免旧状态把用户带回设备日志页。 */
+export function deviceOp(serial: string): DeviceOpId {
+  return store.deviceOps[serial] ?? DEFAULT_DEVICE_OP
+}
+
 function clone<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T
 }
@@ -652,7 +661,7 @@ function clearView(): void {
 
 /**
  * 切到一份日志时，视图该落在哪里由**它属于谁**决定：
- * · 设备的日志 —— 进那台设备的工作区、选中「日志」工具（日志是设备的一部分，不是隔壁标签）
+ * · 设备的日志 —— 进那台设备的工作区、选中「设备日志」工具（日志是设备的一部分，不是隔壁标签）
  * · 本地文件 —— 离开设备区
  */
 function followTabOwner(tab: SessionTab): void {
@@ -670,7 +679,7 @@ function followTabOwner(tab: SessionTab): void {
  * Focus a log tab. Cheap: everything it needs was snapshotted on the way out.
  *
  * 必须先算「它属于谁」再判断是否早退 —— 点当前已经在看的日志，也应当把视图带回它的
- * 工作区（比如刚从设备页的「抓包」切回来）。
+ * 工作区（比如刚从设备页的「网络请求」切回来）。
  */
 export function activateTab(id: string): void {
   const target = store.tabs.find((tab) => tab.id === id) ?? null
@@ -948,7 +957,10 @@ export async function reconnectDevice(serial: string): Promise<boolean> {
  */
 export function openDeviceWorkspace(serial: string): void {
   if (!serial) return
-  if (!store.deviceWorkspaces.includes(serial)) store.deviceWorkspaces.push(serial)
+  if (!store.deviceWorkspaces.includes(serial)) {
+    store.deviceWorkspaces.push(serial)
+    store.deviceOps[serial] = DEFAULT_DEVICE_OP
+  }
   showDeviceWorkspace(serial)
 }
 
@@ -957,7 +969,7 @@ export function showDeviceWorkspace(serial: string): void {
   if (!store.deviceWorkspaces.includes(serial)) return
   store.activeSerial = serial
   store.deviceView = true
-  if ((store.deviceOps[serial] ?? 'log') === 'log') focusDeviceLog(serial)
+  if (deviceOp(serial) === 'log') focusDeviceLog(serial)
 }
 
 /**
@@ -974,8 +986,8 @@ function focusDeviceLog(serial: string): void {
 }
 
 /**
- * 在当前设备里切工具（日志 / 抓包…）。左栏图标和设备页的内容共用这一个状态，所以从
- * 别处点「抓包」能直接回到这台设备的那个工具，而不是两处各记一份。
+ * 在当前设备里切工具（设备控制 / 设备日志 / 网络请求）。左栏图标和设备页的内容共用这一个状态，所以从
+ * 别处点「网络请求」能直接回到这台设备的那个工具，而不是两处各记一份。
  */
 export function setDeviceOp(serial: string, op: DeviceOpId): void {
   store.deviceOps[serial] = op
@@ -1105,7 +1117,7 @@ export async function startDeviceStream(options: DeviceCaptureOptions): Promise<
       // `adb logcat` replays the existing buffer first, so a non-empty start is normal and
       // means "these lines already happened" — worth saying out loud once.
       const replayed = info.entryCount > 0 ? `（含设备缓冲区已有的 ${info.entryCount} 条）` : ''
-      setNotice(`已在这台设备的「日志」工具里开始实时抓取${replayed}，切到别的工具也会继续接收`)
+      setNotice(`已在这台设备的「设备日志」工具里开始实时抓取${replayed}，切到别的工具也会继续接收`)
       return true
     } catch (e) {
       const message = errorMessage(e)

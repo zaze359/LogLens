@@ -12,6 +12,7 @@
 //! - On Windows the child is created with `CREATE_NO_WINDOW`, otherwise every command
 //!   flashes a console window on top of the app.
 
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -467,6 +468,141 @@ pub fn control_shell_args(serial: &str, script: &str) -> Vec<String> {
     control_args(serial, &["shell".to_string(), script.to_string()])
 }
 
+/// 截图经 IPC 传给界面的数据。`data` 是不带前缀的 base64 PNG，前端直接拼进 `<img src>`。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DeviceScreenshot {
+    pub data: String,
+    pub width: u32,
+    pub height: u32,
+    /// 原始 PNG 字节数，不是 base64 的长度。
+    pub bytes: usize,
+}
+
+pub const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+/// 截图上限：4K 屏的 PNG 也远小于这个值；再大基本是设备返回了异常数据。
+const SCREENSHOT_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+/// 老版本 adb 在 Windows 上会把 stdout 的 LF 改写成 CRLF，连 PNG 头都会坏掉。
+/// 只在签名不合法时还原一遍，正常数据一个字节都不动。
+fn undo_crlf(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        if input[i] == b'\r' && i + 1 < input.len() && input[i + 1] == b'\n' {
+            out.push(b'\n');
+            i += 2;
+        } else {
+            out.push(input[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// 正常 PNG 原样返回；只有签名坏掉时才尝试还原被 adb 改写的 CRLF。
+fn normalize_png(data: Vec<u8>) -> Result<Vec<u8>, String> {
+    if data.starts_with(PNG_SIGNATURE) {
+        return Ok(data);
+    }
+    let fixed = undo_crlf(&data);
+    if fixed.starts_with(PNG_SIGNATURE) {
+        Ok(fixed)
+    } else {
+        Err("设备返回的数据不是 PNG，截图失败".to_string())
+    }
+}
+
+fn png_size(bytes: &[u8]) -> Result<(u32, u32), String> {
+    if bytes.len() < 24 {
+        return Err("截图数据不完整，不是有效的 PNG".to_string());
+    }
+    Ok((
+        u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
+        u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]),
+    ))
+}
+
+/// `adb -s <serial> exec-out screencap -p`：直接取设备的 PNG 字节，不在设备上落临时文件。
+///
+/// stdout 可能有几 MB，不能像 `run()` 那样等进程退出再读 —— 管道缓冲区会被写满而死锁。
+/// 读取放进线程，主线程只负责超时轮询；超时就杀掉 adb，让读取线程随管道关闭自然结束。
+pub fn screenshot(adb: &Path, serial: &str) -> Result<DeviceScreenshot, String> {
+    let args = control_args(
+        serial,
+        &[
+            "exec-out".to_string(),
+            "screencap".to_string(),
+            "-p".to_string(),
+        ],
+    );
+    let mut child = command(adb)
+        .args(&args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("无法启动 adb: {e}"))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "无法读取 adb 输出".to_string())?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        stdout.read_to_end(&mut buf).map(|_| buf)
+    });
+
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if started.elapsed() > ADB_TIMEOUT {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("截图超时（{} 秒无响应）", ADB_TIMEOUT.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("等待截图命令结束失败: {e}"));
+            }
+        }
+    }
+
+    let data = reader
+        .join()
+        .map_err(|_| "读取截图数据失败".to_string())?
+        .map_err(|e| format!("读取截图数据失败: {e}"))?;
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("读取 adb 输出失败: {e}"))?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if detail.is_empty() {
+            format!("截图失败（退出码 {:?}）", output.status.code())
+        } else {
+            detail
+        });
+    }
+
+    let data = normalize_png(data)?;
+    if data.len() > SCREENSHOT_MAX_BYTES {
+        return Err(format!(
+            "截图数据超过 {} MB，已拒绝展示",
+            SCREENSHOT_MAX_BYTES / 1024 / 1024
+        ));
+    }
+    let (width, height) = png_size(&data)?;
+    Ok(DeviceScreenshot {
+        data: base64::engine::general_purpose::STANDARD.encode(&data),
+        width,
+        height,
+        bytes: data.len(),
+    })
+}
+
 /// POSIX 单引号转义，用于把用户输入的路径塞进 shell 脚本。
 pub fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
@@ -721,10 +857,386 @@ fn first_error(stderr: &str, fallback: &str) -> String {
     fallback.to_string()
 }
 
+/// 一条 ActivityRecord（栈内的页面或前台页面）。`component` 形如 `com.foo/.MainActivity`。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ActivityRecordInfo {
+    pub component: String,
+    pub package: String,
+    pub task_id: String,
+}
+
+/// 一个任务栈。`activities` 按栈顶 → 栈底排列，`resumed` 表示栈顶是否就是当前前台页面。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ActivityTask {
+    pub id: String,
+    pub package: String,
+    pub display: String,
+    pub activities: Vec<ActivityRecordInfo>,
+    pub resumed: bool,
+}
+
+/// `dumpsys activity activities` 的结构化结果。`raw` 保留原文供折叠查看，
+/// 解析失败时界面仍能看到设备实际说了什么。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ActivityDump {
+    pub foreground: ActivityRecordInfo,
+    pub tasks: Vec<ActivityTask>,
+    pub warning: String,
+    pub raw: String,
+}
+
+/// 取 `#123` 里的任务号。dumpsys 老版写 `#15`，新版也写 `#3998`。
+fn activity_hash_task_id(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'#' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 1 {
+                return text[i + 1..j].to_string();
+            }
+        }
+        i += 1;
+    }
+    String::new()
+}
+
+/// 从 `ActivityRecord{...}` 的叙述里取 `t1234`。新版把 `t1234}` 写在右括号之后，
+/// 老版写在里面；两种都要认。用「t 前不是字母数字 + 后面全是数字」避免误取类名里的 t。
+fn activity_record_task_id(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut best = String::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b't' && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 1 && j - i > best.len() {
+                best = text[i + 1..j].to_string();
+            }
+            i = j.max(i + 1);
+        } else {
+            i += 1;
+        }
+    }
+    best
+}
+
+fn is_component_char(c: char, class: bool) -> bool {
+    c.is_ascii_alphanumeric() || c == '.' || c == '_' || (class && c == '$')
+}
+
+/// 在 `ActivityRecord{...}` / `HistoryRecord{...}` 的括号内找 `包名/.类名`。
+/// 只认形如 `com.foo/.Activity` 的 token，避免把 Intent 里的 act / flg 混进来。
+fn component_from_record(line: &str) -> String {
+    let body = ["ActivityRecord{", "HistoryRecord{"]
+        .iter()
+        .find_map(|marker| {
+            line.find(marker).map(|at| {
+                let rest = &line[at + marker.len()..];
+                let end = rest.find('}').unwrap_or(rest.len());
+                &rest[..end]
+            })
+        })
+        .unwrap_or("");
+    for token in body.split(|c: char| {
+        c.is_whitespace() || matches!(c, '{' | '}' | ',' | '(' | ')' | '=')
+    }) {
+        if let Some((pkg, class)) = token.split_once('/') {
+            if !pkg.is_empty()
+                && !class.is_empty()
+                && pkg.chars().all(|c| is_component_char(c, false))
+                && class.chars().all(|c| is_component_char(c, true))
+            {
+                return format!("{pkg}/{class}");
+            }
+        }
+    }
+    String::new()
+}
+
+fn package_of_component(component: &str) -> String {
+    component.split_once('/').map(|(p, _)| p.to_string()).unwrap_or_default()
+}
+
+/// 任务行的 `A=com.foo` / 老版 `A com.foo` / 新版 `A=10695:com.foo`（带 uid 前缀）。
+fn task_package(line: &str) -> String {
+    let mut parts = line.split(|c: char| c.is_whitespace() || c == '{' || c == '}');
+    while let Some(part) = parts.next() {
+        let value = if let Some(v) = part.strip_prefix("A=") {
+            v
+        } else if part == "A" {
+            parts.next().unwrap_or("")
+        } else {
+            continue;
+        };
+        let value = value.trim_end_matches(|c: char| c == ',' || c == '}' || c == '{');
+        if value.is_empty() {
+            continue;
+        }
+        return match value.split_once(':') {
+            Some((uid, pkg)) if !uid.is_empty() && uid.chars().all(|c| c.is_ascii_digit()) => {
+                pkg.to_string()
+            }
+            _ => value.to_string(),
+        };
+    }
+    String::new()
+}
+
+/// 解析 `dumpsys activity activities`。老版用 `TaskRecord{...}` + `Hist #N: ActivityRecord{u0 pkg/.Act tN}`，
+/// 新版用 `Task{... A=uid:pkg}` + `topResumedActivity=ActivityRecord{...} tN`。
+/// `Running activities (most recent first)` 段会把同一批 Activity 再用 `Run #N` 列一遍，
+/// 这里只把它当作没有 `Hist` 时的兜底，避免任务栈里的页面翻倍。
+pub fn parse_activity_dump(text: &str) -> ActivityDump {
+    let mut tasks: Vec<ActivityTask> = Vec::new();
+    let mut foreground = ActivityRecordInfo::default();
+    let mut display = String::new();
+    let mut in_running = false;
+    let mut pending_task_id = String::new();
+
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+
+        if line.starts_with("Display #") {
+            display = line.split(':').next().unwrap_or(line).trim().to_string();
+            continue;
+        }
+        if line.contains("Running activities (most recent first)")
+            || line.contains("Recent tasks:")
+        {
+            in_running = true;
+            continue;
+        }
+
+        // 前台标记：topResumedActivity / ResumedActivity 比 mResumedActivity / mFocusedApp 更强。
+        let is_focus_marker = line.contains("ResumedActivity:")
+            || line.contains("ResumedActivity=")
+            || line.contains("topResumedActivity")
+            || line.contains("mFocusedApp=");
+        if is_focus_marker && line.contains("ActivityRecord{") {
+            let component = component_from_record(line);
+            if !component.is_empty() {
+                let candidate = ActivityRecordInfo {
+                    component: component.clone(),
+                    package: package_of_component(&component),
+                    task_id: activity_record_task_id(raw),
+                };
+                let strong = line.contains("topResumedActivity") || line.contains("ResumedActivity:");
+                if strong || foreground.component.is_empty() {
+                    foreground = candidate;
+                }
+            }
+        }
+
+        let trimmed = line.trim_start_matches('*').trim();
+        if trimmed.starts_with("Task id #") {
+            pending_task_id = activity_hash_task_id(trimmed);
+            continue;
+        }
+        if (trimmed.starts_with("TaskRecord{") || trimmed.starts_with("Task{")) && !in_running {
+            let mut id = activity_hash_task_id(trimmed);
+            if id.is_empty() {
+                id = std::mem::take(&mut pending_task_id);
+            }
+            tasks.push(ActivityTask {
+                id,
+                package: task_package(trimmed),
+                display: display.clone(),
+                ..Default::default()
+            });
+            continue;
+        }
+
+        let is_hist = line.contains("Hist #");
+        let is_run = line.contains("Run #");
+        if !is_hist && !is_run {
+            continue;
+        }
+        let component = component_from_record(line);
+        if component.is_empty() {
+            continue;
+        }
+        let record = ActivityRecordInfo {
+            component: component.clone(),
+            package: package_of_component(&component),
+            task_id: activity_record_task_id(raw),
+        };
+        if tasks.is_empty() {
+            tasks.push(ActivityTask {
+                id: record.task_id.clone(),
+                package: record.package.clone(),
+                display: display.clone(),
+                ..Default::default()
+            });
+        }
+        let index = tasks
+            .iter()
+            .rposition(|task| !task.id.is_empty() && task.id == record.task_id)
+            .unwrap_or(tasks.len() - 1);
+        // Run 段是同一批页面的重复展示；只有对应任务还没从 Hist 拿到页面时才兜底。
+        if !is_run || tasks[index].activities.is_empty() {
+            tasks[index].activities.push(record);
+        }
+    }
+
+    for task in &mut tasks {
+        task.resumed = task.id == foreground.task_id;
+    }
+
+    let mut warning = String::new();
+    if tasks.is_empty() {
+        warning = "未识别到任务栈，可展开下方原始输出查看".to_string();
+    } else if foreground.component.is_empty() {
+        warning = "未识别到前台 Activity，可展开下方原始输出查看".to_string();
+    }
+
+    ActivityDump {
+        foreground,
+        tasks,
+        warning,
+        raw: text.trim_end().to_string(),
+    }
+}
+
+/// 抓一次前台 Activity 与任务栈。输出上限沿用控制命令的 1 MiB，
+/// 20 秒超时：dumpsys 在忙碌设备上偶尔会慢，但不能让界面一直转。
+pub fn activity_dump(adb: &Path, serial: &str) -> Result<ActivityDump, String> {
+    let output = exec(
+        adb,
+        &control_shell_args(serial, "dumpsys activity activities"),
+        Duration::from_secs(20),
+    )?;
+    if output.exit_code != 0 && output.stdout.is_empty() {
+        return Err(format!(
+            "dumpsys activity 失败: {}",
+            first_error(&output.stderr, "无错误输出")
+        ));
+    }
+    Ok(parse_activity_dump(&output.stdout))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn screenshot_normalizes_crlf_without_touching_a_valid_png() {
+        let valid = [PNG_SIGNATURE, b"rest"].concat();
+        assert_eq!(normalize_png(valid.clone()).unwrap(), valid);
+
+        // 老 adb 在 Windows 上把每个 `\n` 都写成 `\r\n`，连签名里的 CR 都跟着多了一个。
+        let broken = [&b"\x89PNG\r\r\n\x1a\r\n"[..], &b"rest"[..]].concat();
+        assert_eq!(normalize_png(broken).unwrap(), valid);
+        assert!(normalize_png(b"not a png".to_vec()).is_err());
+    }
+
+    #[test]
+    fn screenshot_reads_png_dimensions_from_ihdr() {
+        let mut bytes = [PNG_SIGNATURE, &[0u8; 16]].concat();
+        bytes[16..24].copy_from_slice(&[0, 0, 7, 128, 0, 0, 4, 176]);
+        assert_eq!(png_size(&bytes).unwrap(), (1920, 1200));
+        assert!(png_size(&bytes[..20]).is_err());
+    }
+
+    #[test]
+    fn parses_legacy_task_record_stack_and_resumed_activity() {
+        let text = "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)\n\
+Display #0 (activities from top to bottom):\n\
+  Stack #1: type=standard mode=fullscreen\n\
+    Task id #15\n\
+    TaskRecord{abc123 #15 A=com.example.app U=0 StackId=1 sz=2}\n\
+      Hist #1: ActivityRecord{def456 u0 com.example.app/.DetailActivity t15}\n\
+        Intent { cmp=com.example.app/.DetailActivity }\n\
+      Hist #0: ActivityRecord{789abc u0 com.example.app/.MainActivity t15}\n\
+    ResumedActivity: ActivityRecord{def456 u0 com.example.app/.DetailActivity t15}\n\
+";
+        let dump = parse_activity_dump(text);
+        assert_eq!(dump.tasks.len(), 1);
+        let task = &dump.tasks[0];
+        assert_eq!(task.id, "15");
+        assert_eq!(task.package, "com.example.app");
+        assert_eq!(task.activities.len(), 2);
+        assert_eq!(task.activities[0].component, "com.example.app/.DetailActivity");
+        assert_eq!(task.activities[1].component, "com.example.app/.MainActivity");
+        assert!(task.resumed);
+        assert_eq!(dump.foreground.component, "com.example.app/.DetailActivity");
+        assert_eq!(dump.foreground.task_id, "15");
+        assert_eq!(dump.warning, "");
+    }
+
+    #[test]
+    fn parses_modern_task_with_uid_prefix_and_top_resumed() {
+        let text = "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)\n\
+Display #0 (activities from top to bottom):\n\
+  Task{39ce36e #3998 type=standard A=10695:com.bps.Demo U=0 visible=true sz=1}\n\
+    topResumedActivity=ActivityRecord{6f56770 u0 com.bps.Demo/com.unity3d.player.UnityPlayerActivity} t3998}\n\
+    Hist #0: ActivityRecord{6f56770 u0 com.bps.Demo/com.unity3d.player.UnityPlayerActivity} t3998}\n\
+";
+        let dump = parse_activity_dump(text);
+        assert_eq!(dump.tasks.len(), 1);
+        assert_eq!(dump.tasks[0].package, "com.bps.Demo");
+        assert_eq!(dump.tasks[0].activities.len(), 1);
+        assert_eq!(
+            dump.foreground.component,
+            "com.bps.Demo/com.unity3d.player.UnityPlayerActivity"
+        );
+        assert_eq!(dump.foreground.task_id, "3998");
+        assert!(dump.tasks[0].resumed);
+    }
+
+    #[test]
+    fn run_section_does_not_duplicate_hist_activities() {
+        let text = "Display #0 (activities from top to bottom):\n\
+  TaskRecord{aaf7e47 #346 A=com.sahooz.singleapp U=0 StackId=93 sz=2}\n\
+    Hist #1: ActivityRecord{cafb8f6 u0 com.sahooz.singleapp/.Detail t346}\n\
+    Hist #0: ActivityRecord{8778098 u0 com.sahooz.singleapp/.Main t346}\n\
+    mResumedActivity: ActivityRecord{cafb8f6 u0 com.sahooz.singleapp/.Detail t346}\n\
+Running activities (most recent first):\n\
+  TaskRecord{aaf7e47 #346 A=com.sahooz.singleapp U=0 StackId=93 sz=2}\n\
+    Run #1: ActivityRecord{cafb8f6 u0 com.sahooz.singleapp/.Detail t346}\n\
+    Run #0: ActivityRecord{8778098 u0 com.sahooz.singleapp/.Main t346}\n";
+        let dump = parse_activity_dump(text);
+        assert_eq!(dump.tasks.len(), 1, "Run 段不应再建一个任务");
+        assert_eq!(dump.tasks[0].activities.len(), 2, "Run 段不应重复入栈");
+        assert_eq!(dump.foreground.component, "com.sahooz.singleapp/.Detail");
+        assert!(dump.warning.is_empty());
+    }
+
+    #[test]
+    fn run_section_fallback_when_no_hist_lines() {
+        let text = "Display #0 (activities from top to bottom):\n\
+  TaskRecord{abc #7 A=com.foo U=0 sz=1}\n\
+Running activities (most recent first):\n\
+  TaskRecord{abc #7 A=com.foo U=0 sz=1}\n\
+    Run #0: ActivityRecord{def u0 com.foo/.Main t7}\n";
+        let dump = parse_activity_dump(text);
+        assert_eq!(dump.tasks.len(), 1);
+        assert_eq!(dump.tasks[0].activities.len(), 1);
+        assert_eq!(dump.tasks[0].activities[0].component, "com.foo/.Main");
+    }
+
+    #[test]
+    fn empty_dump_keeps_raw_and_warns() {
+        let text = "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)\nno activities\n";
+        let dump = parse_activity_dump(text);
+        assert!(dump.tasks.is_empty());
+        assert!(dump.foreground.component.is_empty());
+        assert!(!dump.warning.is_empty());
+        assert_eq!(dump.raw, text.trim_end());
+    }
 
     #[test]
     fn parses_ready_unauthorized_and_offline_devices() {

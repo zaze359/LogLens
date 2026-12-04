@@ -36,7 +36,7 @@ const importBusy = computed(() => !!store.importTask)
 
         <button
           class="welcome-card"
-          title="选择一台 Android 设备，打开设备工作区（抓日志 / 抓包 / adb）"
+          title="选择一台 Android 设备，打开设备工作区（设备控制 / 设备日志 / 网络请求）"
           @click="openDevicePicker"
         >
           <span class="welcome-card-icon" aria-hidden="true">

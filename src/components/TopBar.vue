@@ -65,7 +65,7 @@ const sourceTitle = computed(() => {
       尚未载入日志 · 打开日志文件，或选择设备进入设备工作区
     </div>
     <div class="spacer" />
-    <!-- 抓取的开始 / 停止在设备工作区的「日志」工具里，顶栏不再有脱离设备的抓取按钮。
+    <!-- 抓取的开始 / 停止在设备工作区的「设备日志」工具里，顶栏不再有脱离设备的抓取按钮。
          「清空筛选」「导出命中结果」作用于当前日志结果集，已移到日志面板的筛选栏，
          这样它们随面板一起显隐，而不是在顶栏常驻。 -->
     <button class="btn btn-sm" title="打开通用 JSON 格式化面板，可粘贴任意 JSON" @click="openJsonPanel()">
@@ -83,13 +83,13 @@ const sourceTitle = computed(() => {
     <!--
       Two symmetric shortcuts, each creating a workspace tab:
       · 打开日志文件 → 本地文件工作区（多文件靠标签条切换）
-      · 设备        → 选择设备，创建设备工作区（抓日志 / 抓包 / 后续 adb 功能）
+      · 设备        → 选择设备，创建设备工作区（设备控制 / 设备日志 / 网络请求）
     -->
     <template v-if="store.tauriReady">
       <div class="divider-v" />
       <button
         class="btn btn-sm"
-        title="选择一台 Android 设备，打开设备工作区（抓日志 / 抓包 / adb）"
+        title="选择一台 Android 设备，打开设备工作区（设备控制 / 设备日志 / 网络请求）"
         @click="openDevicePicker"
       >
         设备
