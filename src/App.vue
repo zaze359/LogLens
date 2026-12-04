@@ -4,7 +4,6 @@ import { getCurrentWebview } from '@tauri-apps/api/webview'
 import AppSidebar from './components/AppSidebar.vue'
 import WelcomePanel from './components/WelcomePanel.vue'
 import LogPane from './components/LogPane.vue'
-import LogDetail from './components/LogDetail.vue'
 import DevicePage from './components/device/DevicePage.vue'
 import DeviceWorkbenchHead from './components/device/DeviceWorkbenchHead.vue'
 import DeviceCaptureBar from './components/device/DeviceCaptureBar.vue'
@@ -184,9 +183,6 @@ onBeforeUnmount(() => {
           :serial="serial"
         />
       </section>
-
-      <!-- 日志详情固定在右侧下半区，不再以抽屉盖住日志表格 -->
-      <LogDetail />
 
       <DevicePickerDialog v-if="store.devicePicker" />
 

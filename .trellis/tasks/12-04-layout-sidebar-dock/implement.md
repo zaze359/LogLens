@@ -28,3 +28,10 @@ git status --short
 
 - 单步回滚点：每个组件修改前文件在 git 中可恢复；`npm run build` 失败时优先修复类型错误，不通过降级删功能绕过。
 - 整体回滚：`git checkout -- src/components src/App.vue src/styles/main.css`，并恢复被删除的 `TopBar.vue` / `SessionTabs.vue`（`git checkout -- src/components/TopBar.vue src/components/SessionTabs.vue`）。
+
+## 修正轮（用户反馈：详情不放底部、不常驻）
+
+1. `LogDetail.vue` 恢复为右侧抽屉，只在 `store.selected` 有值时由 `LogPane` 用 `v-if` 渲染。
+2. `LogPane.vue` 重新 import 并挂载 `<LogDetail v-if="store.selected" />`；`App.vue` 移除 `LogDetail` 引用，`.app-main` 不再有 `.detail-dock`。
+3. `main.css` 删除 `.detail-dock*` 规则，恢复 `.drawer` / `.drawer-head` / `.drawer-body` 样式。
+4. 同步更新 PRD / design 与前端规范中的布局约定；`npm run build` 复核。

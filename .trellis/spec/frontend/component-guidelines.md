@@ -96,14 +96,15 @@ const restoreTarget = computed(() => boundSerial.value || props.serial)
 
 ## App Shell Layout
 
-**Design Decision: 左侧工作区 + 右侧上下分栏** (2026-12-04, task `12-04-layout-sidebar-dock`)
+**Design Decision: 左侧工作区 + 右侧内容区** (2026-12-04, task `12-04-layout-sidebar-dock`)
 
-- `App.vue` 是唯一的布局所有者：`.app-shell` 横向排列 `AppSidebar` 与 `.app-main`；`.app-main` 纵向排列 `.workspace-head`、`.content-stage`、`.detail-dock`。
+- `App.vue` 是唯一的布局所有者：`.app-shell` 横向排列 `AppSidebar` 与 `.app-main`；`.app-main` 纵向排列 `.workspace-head` 与 `.content-stage`。不要在 `.app-main` 下加常驻分栏。
 - 「工作区」的粒度只有两种：一台设备、一个日志文件。`AppSidebar` 列出它们；设备控制 / 设备日志 / 网络请求是设备工作区下面的工具项，不是并列工作区。
-- 旧顶栏 (`TopBar.vue`) 与标签条 (`SessionTabs.vue`) 已删除。它们的入口分别迁到侧栏快捷入口 / 新工作区菜单，文件元信息迁到 `.workspace-head`，日志详情从抽屉改为底部 `LogDetail` 停靠栏。
+- 旧顶栏 (`TopBar.vue`) 与标签条 (`SessionTabs.vue`) 已删除。它们的入口分别迁到侧栏快捷入口 / 新工作区菜单，文件元信息迁到 `.workspace-head`。
+- 日志详情仍由 `LogPane` 内的 `LogDetail` 以 `v-if="store.selected"` 渲染成右侧浮层：选中才出现、关闭即卸载，不常驻、不放底部。
 - 新增全局入口时放进 `AppSidebar` 的快捷入口或新工作区菜单，不要再恢复顶栏；新增设备工具时改 `device/operations.ts`，它会自动出现在侧栏设备工作区下。
 
-**Why**: 一个窗口只有一层导航能避免「顶栏按钮 / 标签条 / 设备工具栏」三处都声称自己是工作区切换器；详情停靠栏也让长堆栈不再被浮动抽屉盖住。
+**Why**: 一个窗口只有一层导航能避免「顶栏按钮 / 标签条 / 设备工具栏」三处都声称自己是工作区切换器；详情按需浮层则不长期挤占日志表格的宽度。
 
 ## Pane Lifetime and Visibility
 

@@ -18,13 +18,13 @@
     ├── .workspace-head (40px)      ← 原 TopBar 的文件元信息
     ├── .banner (v-if，沿用)
     ├── .content-stage (flex: 1)    ← 欢迎页 / LogPane / 设备页 / 采集入口
-    ├── .detail-dock (~196px)       ← 原 LogDetail 抽屉改为底部停靠
+    │   └── LogDetail (v-if selected, 右侧浮层)
     └── 浮层（Picker / JSON / 代理 / 更新 / 导入 / toast）
 ```
 
 - `.content-stage` 内部继续用 `v-show` 常驻挂载 `LogPane` 与每台 `DevicePage`；设备工具横条 `DeviceToolRail` 不再单独占内容区宽度，它的三棵树搬进左侧设备工作区下面。
 - `DeviceWorkbenchHead` / `DeviceCaptureBar` 仍留在内容区顶部，保持连接状态与采集入口跟随设备日志。
-- 详情栏始终渲染：有选中日志显示内容，无选中显示引导；关闭按钮只清 `store.selected`，不卸载面板。
+- 日志详情回到 `LogPane` 内部、以 `v-if="store.selected"` 渲染的右侧抽屉；关闭只清 `store.selected`，未选中时不渲染也不占宽度。底部停靠栏整体移除。
 
 ## Data Flow
 
