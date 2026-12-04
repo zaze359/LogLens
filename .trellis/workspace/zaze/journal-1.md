@@ -118,3 +118,39 @@
 ### Next Steps
 
 - 在 Tauri 桌面端用真实日志文件与 adb 设备走一遍工作区切换、采集与详情复制
+
+
+## Session 5: 详情布局修正：右侧按需浮层
+<!-- trellis-session: v=2 fp=541bae25cb5de651 -->
+
+**Date**: 2026-12-04
+**Task**: 详情布局修正：右侧按需浮层
+**Branch**: `feat/layout-sidebar-dock`
+
+### Summary
+
+按用户反馈把日志详情从底部常驻停靠栏改回右侧浮层（选中才渲染），并移除底部区域。
+
+### Main Changes
+
+- LogDetail 恢复原右侧抽屉，LogPane 用 v-if 按需渲染
+- App.vue / main.css 去掉 .detail-dock，内容区占满右侧
+- 同步 PRD / design / implement / 前端规范
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `7ef71fe` | fix(ui): 日志详情恢复为右侧按需浮层并移除底部停靠栏 |
+
+### Testing
+
+- [OK] npm run build 通过；LogDetail 与原始版本 diff 为空
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- 在 Tauri 桌面端点验选中/关闭详情浮层的交互
