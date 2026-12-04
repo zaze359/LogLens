@@ -154,3 +154,35 @@
 ### Next Steps
 
 - 在 Tauri 桌面端点验选中/关闭详情浮层的交互
+
+
+## Session 6: 设备定位去重：只保留 DeviceWorkbenchHead
+<!-- trellis-session: v=2 fp=03897e67586ad307 -->
+
+**Date**: 2026-12-04
+**Task**: 设备定位去重：只保留 DeviceWorkbenchHead
+**Branch**: `feat/layout-sidebar-dock`
+
+### Summary
+
+按用户反馈去掉设备视图重复的设备名/serial/状态行：.workspace-head 改为只服务文件工作区与欢迎页。
+
+### Main Changes
+
+- App.vue 的 .workspace-head 加 v-if=!deviceView，删除设备相关计算与导入
+- 设备视图继续由 DeviceWorkbenchHead 单独承担定位/重连/关闭
+- 同步 PRD/design/implement/前端规范
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `e4e6dc2` | fix(ui): 设备视图去掉重复的工作区定位头 |
+
+### Testing
+
+- [OK] npm run build 通过
+
+### Status
+
+[OK] **Completed**
