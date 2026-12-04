@@ -8,8 +8,8 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-1.md`
-- **Total Sessions**: 3
-- **Last Active**: 2026-11-26
+- **Total Sessions**: 4
+- **Last Active**: 2026-12-04
 <!-- @@@/auto:current-status -->
 
 ---
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~84 | Active |
+| `journal-1.md` | ~120 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -29,6 +29,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 4 | 2026-12-04 | 左工作区 + 右上下分栏布局改版 | `e0e66e8` | `feat/layout-sidebar-dock` |
 | 3 | 2026-11-26 | 实时抓取日志支持清空已抓内容 | `77732d29f5cb9d5e146fdb67551500ca2dbffd75` | `main` |
 | 2 | 2026-11-19 | 统一抓包代理：单一监听 + 设备自动配置 + 分流显示 | `a3e4ee0` | `main` |
 | 1 | 2026-11-19 | 统一抓包代理：单一监听 + 设备自动配置 + 分流显示 | - | `main` |

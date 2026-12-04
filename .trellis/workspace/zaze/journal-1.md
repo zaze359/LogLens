@@ -82,3 +82,39 @@
 ### Next Steps
 
 - 在 main 上依次提交前序并行改动后，cherry-pick 77732d2 或合并分支 logcat-clear
+
+
+## Session 4: 左工作区 + 右上下分栏布局改版
+<!-- trellis-session: v=2 fp=b9ab0f491e45c91c -->
+
+**Date**: 2026-12-04
+**Task**: 左工作区 + 右上下分栏布局改版
+**Branch**: `feat/layout-sidebar-dock`
+
+### Summary
+
+按截图把主界面改为左侧快捷入口/工作区 + 右侧标题栏/内容/日志详情停靠栏，顶栏与标签条入口迁移到侧栏。
+
+### Main Changes
+
+- 新增 AppSidebar，工作区以设备/文件为单位，设备工具嵌套在设备工作区下
+- LogDetail 从右侧抽屉改为底部停靠栏；LogPane 保持常驻挂载
+- 删除 TopBar / SessionTabs / DeviceToolRail，更新 CSS 与前端规范
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `e0e66e8` | feat(ui): 主界面改为左侧工作区与右侧上下分栏布局 |
+
+### Testing
+
+- [OK] npm run build 通过（vue-tsc + vite build）
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- 在 Tauri 桌面端用真实日志文件与 adb 设备走一遍工作区切换、采集与详情复制
