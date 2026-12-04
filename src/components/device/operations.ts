@@ -8,7 +8,7 @@ export interface DeviceOperation {
 
 /**
  * 一台设备下能做的事。这一层是「设备」和「它的内容（日志、请求表…）」之间的那一层：
- * 标签条第二行按这份列表渲染，`DevicePage` 按同一份列表决定显示哪个功能体。
+ * 左侧工作区里的设备工具按这份列表渲染，`DevicePage` 按同一份列表决定显示哪个功能体。
  *
  * 加一项功能：这里加一条 → `DevicePage` 加一个 `v-show` 区块 → 会留在设备上的状态写进
  * `shutdownOperations()`。

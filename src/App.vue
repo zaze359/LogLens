@@ -1,12 +1,11 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted } from 'vue'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
-import TopBar from './components/TopBar.vue'
-import SessionTabs from './components/SessionTabs.vue'
+import AppSidebar from './components/AppSidebar.vue'
 import WelcomePanel from './components/WelcomePanel.vue'
 import LogPane from './components/LogPane.vue'
+import LogDetail from './components/LogDetail.vue'
 import DevicePage from './components/device/DevicePage.vue'
-import DeviceToolRail from './components/device/DeviceToolRail.vue'
 import DeviceWorkbenchHead from './components/device/DeviceWorkbenchHead.vue'
 import DeviceCaptureBar from './components/device/DeviceCaptureBar.vue'
 import DevicePickerDialog from './components/device/DevicePickerDialog.vue'
@@ -16,7 +15,8 @@ import ErrorLogPanel from './components/ErrorLogPanel.vue'
 import JsonFormatPanel from './components/JsonFormatPanel.vue'
 import ProxyServerPanel from './components/ProxyServerPanel.vue'
 import UpdatePanel from './components/UpdatePanel.vue'
-import { deviceOp, init, loadFile, store } from './stores/session'
+import { DEVICE_OPERATIONS } from './components/device/operations'
+import { deviceBySerial, deviceOp, init, loadFile, store } from './stores/session'
 
 let unlistenDrop: (() => void) | null = null
 
@@ -68,6 +68,33 @@ function deviceToolVisible(serial: string): boolean {
   return deviceOp(serial) !== 'log'
 }
 
+/* ---- 右侧标题栏：把旧顶栏的文件元信息收进当前工作区的标题行 ---- */
+const device = computed(() => deviceBySerial(store.activeSerial))
+const headTitle = computed<string>(() => {
+  if (store.deviceView) return device.value?.model || store.activeSerial || '设备工作区'
+  return store.fileInfo?.fileName || '未打开日志'
+})
+const readableSize = computed<string>(() => {
+  const bytes = store.fileInfo?.sizeBytes ?? 0
+  if (bytes <= 0) return ''
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`
+})
+const deviceState = computed<string>(() => device.value?.state || '')
+const currentOpLabel = computed<string>(
+  () => DEVICE_OPERATIONS.find((op) => op.id === currentOp.value)?.label || ''
+)
+const sourceBadge = computed<string>(() =>
+  store.fileInfo?.source === 'stream' ? '实时' : ''
+)
+const sourceTitle = computed<string>(() => {
+  if (!store.fileInfo) return ''
+  if (store.fileInfo.source === 'file') return store.fileInfo.path
+  const adb = store.fileInfo.streaming ? '正在通过 adb logcat 实时抓取' : '已结束的 adb logcat 实时抓取'
+  return `${adb}（${store.fileInfo.device}）`
+})
+
 onMounted(async () => {
   await init()
   if (!store.tauriReady) return
@@ -91,42 +118,56 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="app-shell">
-    <TopBar />
-    <SessionTabs />
+    <AppSidebar />
 
-    <div v-if="store.error" class="banner">
-      <span>{{ store.error }}</span>
-      <div class="spacer" />
-      <button class="btn btn-ghost btn-sm" @click="store.error = ''">关闭</button>
-    </div>
-    <div v-else-if="!store.tauriReady" class="banner info">
-      浏览器预览模式：界面可查看，本地文件读写、设备抓取与规则持久化请在 Tauri 客户端中运行（npm run tauri dev）。
-    </div>
+    <main class="app-main">
+      <header class="workspace-head">
+        <strong class="workspace-head-title" :title="sourceTitle || headTitle">{{ headTitle }}</strong>
+        <div v-if="store.deviceView" class="workspace-head-meta">
+          <span class="mono">{{ store.activeSerial }}</span>
+          <span class="device-page-state" :class="{ warn: deviceState !== 'device' }">
+            {{ deviceState === 'device' ? '已连接' : deviceState || '未连接' }}
+          </span>
+          <span v-if="currentOpLabel">{{ currentOpLabel }}</span>
+        </div>
+        <div v-else-if="store.fileInfo" class="workspace-head-meta">
+          <span v-if="readableSize">{{ readableSize }}</span>
+          <span>{{ store.fileInfo.totalLines.toLocaleString() }} 行</span>
+          <span>{{ store.fileInfo.entryCount.toLocaleString() }} 条</span>
+          <span v-if="store.fileInfo.unparsedLines > 0" class="muted">
+            未识别 {{ store.fileInfo.unparsedLines }}
+          </span>
+        </div>
+        <div v-else class="workspace-head-meta muted">尚未载入日志 · 从左侧新建工作区或直接拖入文件</div>
+        <div class="spacer" />
+        <span v-if="sourceBadge" class="source-badge" :class="{ live: store.fileInfo?.source === 'stream' }">
+          <span v-if="store.fileInfo?.source === 'stream'" class="live-dot" />
+          {{ sourceBadge }}
+        </span>
+      </header>
 
-    <!--
-      工作区内容。设备工作区左边多一条工具栏：设备控制 / 设备日志 / 网络请求都是这台设备的工具，不是另一个
-      并列的工作区，所以关掉设备时它们一起关闭。
-    -->
-    <div class="app-body">
-      <DeviceToolRail
-        v-if="store.deviceView && store.activeSerial"
-        :serial="store.activeSerial"
-      />
+      <div v-if="store.error" class="banner">
+        <span>{{ store.error }}</span>
+        <div class="spacer" />
+        <button class="btn btn-ghost btn-sm" @click="store.error = ''">关闭</button>
+      </div>
+      <div v-else-if="!store.tauriReady" class="banner info">
+        浏览器预览模式：界面可查看，本地文件读写、设备抓取与规则持久化请在 Tauri 客户端中运行（npm run tauri dev）。
+      </div>
 
-      <div class="app-body-main">
-        <!-- 设备层头部：连接状态与重连只在这里出现，两个工具共用；切工具不影响它 -->
+      <!--
+        内容区：设备工具的切换留在左侧工作区下面，这里只负责显示当前工作区的内容。
+        日志面板与每台设备页面常驻挂载（v-show），切工具不会打断正在跑的采集。
+      -->
+      <section class="content-stage">
         <DeviceWorkbenchHead
           v-if="store.deviceView && store.activeSerial"
           :serial="store.activeSerial"
         />
-
-        <!-- 采集状态条：抓取是这台设备的事，状态和停止入口都留在「设备日志」工具里 -->
         <DeviceCaptureBar v-show="store.deviceView && logVisible" :serial="store.activeSerial" />
 
-        <!-- 冷启动 / 关掉所有工作区：先给入口页；日志面板继续挂载，只是隐藏 -->
         <WelcomePanel v-if="welcomeVisible" />
 
-        <!-- 日志面板只有一份实例，两种来源共用 -->
         <LogPane v-show="logVisible" />
 
         <div v-show="needCapture" class="capture-empty">
@@ -136,31 +177,33 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <!-- 每台设备一个页面，常驻挂载（v-show 隐藏），切换工具不会打断正在跑的采集 -->
         <DevicePage
           v-for="serial in store.deviceWorkspaces"
           :key="serial"
           v-show="deviceToolVisible(serial)"
           :serial="serial"
         />
-      </div>
-    </div>
+      </section>
 
-    <DevicePickerDialog v-if="store.devicePicker" />
+      <!-- 日志详情固定在右侧下半区，不再以抽屉盖住日志表格 -->
+      <LogDetail />
 
-    <ErrorLogPanel v-if="store.errorLogOpen" />
+      <DevicePickerDialog v-if="store.devicePicker" />
 
-    <JsonFormatPanel v-if="store.jsonPanel.open" />
+      <ErrorLogPanel v-if="store.errorLogOpen" />
 
-    <!-- 独立代理不属于任何设备，所以挂在应用层，而不是设备工作区里 -->
-    <ProxyServerPanel v-if="store.proxyPanelOpen" />
+      <JsonFormatPanel v-if="store.jsonPanel.open" />
 
-    <UpdatePanel v-if="store.updateOpen" />
+      <!-- 独立代理不属于任何设备，所以挂在应用层，而不是设备工作区里 -->
+      <ProxyServerPanel v-if="store.proxyPanelOpen" />
 
-    <Transition name="fade">
-      <ImportOverlay v-if="store.importTask?.visible" />
-    </Transition>
+      <UpdatePanel v-if="store.updateOpen" />
 
-    <div v-if="store.notice" class="toast">{{ store.notice }}</div>
+      <Transition name="fade">
+        <ImportOverlay v-if="store.importTask?.visible" />
+      </Transition>
+
+      <div v-if="store.notice" class="toast">{{ store.notice }}</div>
+    </main>
   </div>
 </template>

@@ -1,0 +1,30 @@
+# Implementation Plan — 左右布局改版
+
+## Ordered Steps
+
+1. 新增 `src/components/AppSidebar.vue`：品牌、新工作区下拉、快捷入口、工作区列表（设备嵌套工具 / 文件）、过滤输入、底部版本入口。只用现有 store 函数与 `DEVICE_OPERATIONS`。
+2. 重写 `src/components/LogDetail.vue`：从绝对定位抽屉改为底部停靠栏（字段 + 原文并排，空态引导），保留复制与关闭行为。
+3. 修改 `src/components/LogPane.vue`：移除内部 `<LogDetail>`，只保留 `RuleSidebar` + `main-pane`。
+4. 修改 `src/App.vue`：引入 `AppSidebar`；删除 `TopBar` / `SessionTabs` / `DeviceToolRail` 的直接使用；搭出 `.app-main > .workspace-head + .content-stage + .detail-dock`；把错误 / 浏览器预览提示放进右侧；保留所有浮层。
+5. 更新 `src/styles/main.css`：新增侧栏 / 工作区列表 / 标题栏 / 详情栏样式；清理 `.topbar`、`.tabbar`、`.drawer` 等失效规则；保留 `.brand`、`.source-badge`、`.live-dot` 等仍被引用的类。
+6. 删除 `src/components/TopBar.vue` 与 `src/components/SessionTabs.vue`。
+7. 运行 `npm run build`，修复类型 / 打包错误；按 PRD 验收清单逐项人工核对。
+
+## Validation Commands
+
+```bash
+cd /Users/zhaozhen/Documents/GitRepository/LogAnalyse
+npm run build
+git status --short
+```
+
+## Review Gates
+
+- 实现后先确认：所有旧顶栏入口在侧栏都有对应入口；设备工具切换不会卸载 `DevicePage` / `LogPane`。
+- 样式只用 `main.css` 的 CSS 变量与既有类族，不引入组件 `<style>`、不硬编码新色值。
+- 变更仅限前端布局；`src-tauri/` 与 `src/types.ts` / `src/stores/session.ts` 不应出现 diff。
+
+## Rollback
+
+- 单步回滚点：每个组件修改前文件在 git 中可恢复；`npm run build` 失败时优先修复类型错误，不通过降级删功能绕过。
+- 整体回滚：`git checkout -- src/components src/App.vue src/styles/main.css`，并恢复被删除的 `TopBar.vue` / `SessionTabs.vue`（`git checkout -- src/components/TopBar.vue src/components/SessionTabs.vue`）。

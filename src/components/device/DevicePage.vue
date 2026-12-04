@@ -30,11 +30,11 @@ async function shutdownOperations(): Promise<void> {
   await networkTab.value?.shutdown()
 }
 
-// The tab strip closes this workspace from outside the component, so cleanup is registered.
+// The sidebar closes this workspace from outside the component, so cleanup is registered.
 onMounted(() => registerDeviceCleanup(props.serial, shutdownOperations))
 onBeforeUnmount(() => {
   registerDeviceCleanup(props.serial, null)
-  // Unmounted without going through the tab strip (window close): best effort only, the
+  // Unmounted without going through the sidebar (window close): best effort only, the
   // Rust-side guards and the proxy journal are the real guarantee.
   void shutdownOperations()
 })
