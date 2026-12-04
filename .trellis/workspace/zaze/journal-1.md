@@ -186,3 +186,35 @@
 ### Status
 
 [OK] **Completed**
+
+
+## Session 7: 新工作区改为默认面板
+<!-- trellis-session: v=2 fp=94f592baae65a09a -->
+
+**Date**: 2026-12-04
+**Task**: 新工作区改为默认面板
+**Branch**: `feat/layout-sidebar-dock`
+
+### Summary
+
+按用户反馈去掉「新工作区」下拉菜单：点击直接切到与冷启动默认面板一致的 WelcomePanel。
+
+### Main Changes
+
+- store 新增 newWorkspaceView + showNewWorkspace()，进入工作区时自动关闭
+- AppSidebar 删除下拉，按钮与工作区区 + 都触发面板；App.vue 用 welcomeVisible 统一控制
+- WelcomePanel 标题改为「新建工作区」；移除默认工作区行与下拉样式
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `48228e7` | feat(ui): 新工作区改为默认面板，去掉下拉选择 |
+
+### Testing
+
+- [OK] npm run build 通过
+
+### Status
+
+[OK] **Completed**

@@ -8,7 +8,7 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-1.md`
-- **Total Sessions**: 6
+- **Total Sessions**: 7
 - **Last Active**: 2026-12-04
 <!-- @@@/auto:current-status -->
 
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~188 | Active |
+| `journal-1.md` | ~220 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -29,6 +29,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 7 | 2026-12-04 | 新工作区改为默认面板 | `48228e7` | `feat/layout-sidebar-dock` |
 | 6 | 2026-12-04 | 设备定位去重：只保留 DeviceWorkbenchHead | `e4e6dc2` | `feat/layout-sidebar-dock` |
 | 5 | 2026-12-04 | 详情布局修正：右侧按需浮层 | `7ef71fe` | `feat/layout-sidebar-dock` |
 | 4 | 2026-12-04 | 左工作区 + 右上下分栏布局改版 | `e0e66e8` | `feat/layout-sidebar-dock` |
