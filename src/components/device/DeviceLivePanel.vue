@@ -287,14 +287,14 @@ watch(
     if (previous && serial !== previous[0]) {
       void stop()
       error.value = ''
+      return
     }
-    if (active && connected && !running.value && !starting.value) {
-      void start()
-    } else if ((!active || !connected) && (running.value || starting.value)) {
+    // 切到本面板不再自动开始，启动完全交给用户点「开始实时操控」。
+    // 离开 / 断连仍要停掉，避免锁屏或离开工作区后设备侧还在录屏。
+    if ((!active || !connected) && (running.value || starting.value)) {
       void stop()
     }
-  },
-  { immediate: true }
+  }
 )
 
 onMounted(() => {
