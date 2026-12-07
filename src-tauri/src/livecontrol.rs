@@ -60,7 +60,11 @@ pub struct LiveMirrorStatus {
 
 /// 前端发来的操控动作。`kind` 是内部标签，TS 侧是同名联合类型。
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum LiveInputAction {
     Tap {
         x: i32,
@@ -938,6 +942,14 @@ mod tests {
         assert_eq!(validate_quality(720, 2_000_000).unwrap(), (720, 2_000_000));
         assert!(validate_quality(360, 2_000_000).is_err());
         assert!(validate_quality(720, 1).is_err());
+    }
+
+    #[test]
+    fn input_action_deserializes_frontend_camel_case_fields() {
+        // Tauri 收到的是前端原样发的 JSON；字段名必须和 TS 联合类型一致。
+        let json = r#"{"kind":"swipe","x1":1,"y1":2,"x2":3,"y2":4,"durationMs":300}"#;
+        let action: LiveInputAction = serde_json::from_str(json).unwrap();
+        assert_eq!(input_script(&action).unwrap(), "input swipe 1 2 3 4 300");
     }
 
     #[test]
