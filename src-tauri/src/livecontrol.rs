@@ -409,6 +409,44 @@ impl AnnexBParser {
     }
 }
 
+/// 前端按视频帧坐标（如 720×450）上报点击，而 `input tap/swipe` 用的是设备当前
+/// 显示坐标（如 1920×1200）。不换算就会「点得越靠边偏得越多」；中心点偏差最小。
+/// 只有坐标类动作需要换算，按键 / 文本 / 旋转原样透传。
+pub fn scale_input_action(
+    action: &LiveInputAction,
+    frame_width: u32,
+    frame_height: u32,
+    device_width: u32,
+    device_height: u32,
+) -> LiveInputAction {
+    let map = |v: i32, from: u32, to: u32| -> i32 {
+        if from == 0 {
+            return v;
+        }
+        ((v as f64 * to as f64 / from as f64).round() as i32).clamp(0, to as i32)
+    };
+    match action {
+        LiveInputAction::Tap { x, y } => LiveInputAction::Tap {
+            x: map(*x, frame_width, device_width),
+            y: map(*y, frame_height, device_height),
+        },
+        LiveInputAction::Swipe {
+            x1,
+            y1,
+            x2,
+            y2,
+            duration_ms,
+        } => LiveInputAction::Swipe {
+            x1: map(*x1, frame_width, device_width),
+            y1: map(*y1, frame_height, device_height),
+            x2: map(*x2, frame_width, device_width),
+            y2: map(*y2, frame_height, device_height),
+            duration_ms: *duration_ms,
+        },
+        other => other.clone(),
+    }
+}
+
 /// 设备 shell 脚本只由校验过的数字和转义后的文本拼成，不经本地 shell。
 pub fn input_script(action: &LiveInputAction) -> Result<String, String> {
     let clamped = |v: i32| -> i32 { v.clamp(0, 4096) };
@@ -528,8 +566,12 @@ pub struct LiveMirror {
     reader: Option<JoinHandle<()>>,
     stderr_reader: Option<JoinHandle<()>>,
     codec: Arc<Mutex<String>>,
+    /// 视频帧尺寸（`screenrecord --size` 缩放后），前端 canvas 的坐标域。
     width: u32,
     height: u32,
+    /// 设备当前显示尺寸，`input tap/swipe` 用的物理坐标域。
+    device_width: u32,
+    device_height: u32,
     original_rotation: Option<(String, String)>,
     app: AppHandle,
     started_at: Instant,
@@ -555,10 +597,11 @@ impl LiveMirror {
             adb::run(&adb, &adb::control_shell_args(serial, "wm size")).unwrap_or_default();
         let display_out =
             adb::run(&adb, &adb::control_shell_args(serial, "dumpsys display")).unwrap_or_default();
-        let (width, height) = parse_display_size(&display_out)
+        // 设备物理尺寸和视频帧尺寸分开记：前者用于 input 坐标换算，后者用于录屏。
+        let (device_width, device_height) = parse_display_size(&display_out)
             .or_else(|| parse_wm_size(&wm_out))
-            .map(|(w, h)| scaled_size(w, h, max_dimension))
             .unwrap_or((720, 1280));
+        let (width, height) = scaled_size(device_width, device_height, max_dimension);
         let args = adb::control_args(
             serial,
             &[
@@ -651,6 +694,8 @@ impl LiveMirror {
             codec,
             width,
             height,
+            device_width,
+            device_height,
             original_rotation,
             app,
             started_at,
@@ -671,7 +716,15 @@ impl LiveMirror {
 
     /// 操控指令不依赖画面线程：点击立刻发到设备，不等下一帧。
     pub fn input(&self, action: &LiveInputAction) -> Result<(), String> {
-        let script = input_script(action)?;
+        // 前端坐标是在缩放后的视频帧里量的，这里换算回设备物理坐标。
+        let scaled = scale_input_action(
+            action,
+            self.width,
+            self.height,
+            self.device_width,
+            self.device_height,
+        );
+        let script = input_script(&scaled)?;
         let output = adb::exec(
             &self.adb,
             &adb::control_shell_args(&self.serial, &script),
@@ -942,6 +995,39 @@ mod tests {
         assert_eq!(validate_quality(720, 2_000_000).unwrap(), (720, 2_000_000));
         assert!(validate_quality(360, 2_000_000).is_err());
         assert!(validate_quality(720, 1).is_err());
+    }
+
+    #[test]
+    fn input_coordinates_are_scaled_from_frame_to_device_space() {
+        // 720x450 的视频帧对应 1920x1200 的设备：右下角要点到设备右下角。
+        let tap = LiveInputAction::Tap { x: 720, y: 450 };
+        let scaled = scale_input_action(&tap, 720, 450, 1920, 1200);
+        assert_eq!(input_script(&scaled).unwrap(), "input tap 1920 1200");
+
+        let half = LiveInputAction::Tap { x: 360, y: 225 };
+        assert_eq!(
+            input_script(&scale_input_action(&half, 720, 450, 1920, 1200)).unwrap(),
+            "input tap 960 600"
+        );
+
+        let swipe = LiveInputAction::Swipe {
+            x1: 0,
+            y1: 0,
+            x2: 360,
+            y2: 225,
+            duration_ms: 300,
+        };
+        assert_eq!(
+            input_script(&scale_input_action(&swipe, 720, 450, 1920, 1200)).unwrap(),
+            "input swipe 0 0 960 600 300"
+        );
+
+        // 非坐标动作不受影响。
+        let key = LiveInputAction::Key { code: 4 };
+        assert_eq!(
+            input_script(&scale_input_action(&key, 720, 450, 1920, 1200)).unwrap(),
+            "input keyevent 4"
+        );
     }
 
     #[test]
