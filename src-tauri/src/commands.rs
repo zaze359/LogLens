@@ -5,6 +5,7 @@ use base64::Engine as _;
 use crate::adb;
 use crate::builtin;
 use crate::config_store::{self, RulesView};
+use crate::livecontrol::{LiveInputAction, LiveMirror, LiveMirrorStatus};
 use crate::logcat::{self, LogcatParser, ParseOutcome};
 use crate::model::{
     CdpCaptureOptions, DeviceCaptureOptions, FileInfo, FilterSpec, LogEntry, NetworkPollResult,
@@ -25,7 +26,7 @@ use std::fs;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -1263,6 +1264,110 @@ pub async fn cancel_screen_recording(
         .map_err(|e| format!("取消录像线程异常: {e}"))??;
     capture_flow("device.record", "设备录像已取消", &format!("serial={serial}"));
     Ok(())
+}
+
+/// 开始设备实时镜像。录像与镜像都会跑 screenrecord，所以同设备只能有一个。
+#[tauri::command]
+pub fn start_live_mirror(
+    serial: String,
+    max_dimension: u32,
+    bitrate_bps: u32,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<LiveMirrorStatus, String> {
+    let serial = control_serial(&serial)?;
+    {
+        let recordings = state
+            .recordings
+            .lock()
+            .map_err(|e| format!("状态锁异常: {e}"))?;
+        if recordings.contains_key(&serial) {
+            return Err("该设备正在录像。请先停止录像，再开始实时操控。".to_string());
+        }
+    }
+    {
+        let mirrors = state
+            .live_mirrors
+            .lock()
+            .map_err(|e| format!("状态锁异常: {e}"))?;
+        if mirrors.contains_key(&serial) {
+            return Err("该设备正在实时操控，无需重复启动。".to_string());
+        }
+    }
+    let mirror = LiveMirror::start(app, &serial, max_dimension, bitrate_bps)?;
+    let status = mirror.status();
+    state
+        .live_mirrors
+        .lock()
+        .map_err(|e| format!("状态锁异常: {e}"))?
+        .insert(serial.clone(), Arc::new(Mutex::new(mirror)));
+    capture_flow("device.live", "实时镜像已启动", &format!("serial={serial}"));
+    Ok(status)
+}
+
+/// 停止镜像。重复调用是安全的：没有在跑就返回停止态，不弹错误。
+#[tauri::command]
+pub fn stop_live_mirror(serial: String, state: State<'_, AppState>) -> Result<LiveMirrorStatus, String> {
+    let serial = control_serial(&serial)?;
+    let mirror = {
+        let mut mirrors = state
+            .live_mirrors
+            .lock()
+            .map_err(|e| format!("状态锁异常: {e}"))?;
+        mirrors.remove(&serial)
+    };
+    if let Some(mirror) = mirror {
+        let mut mirror = mirror.lock().unwrap_or_else(|p| p.into_inner());
+        mirror.stop();
+        capture_flow("device.live", "实时镜像已停止", &format!("serial={serial}"));
+    }
+    Ok(LiveMirrorStatus {
+        serial,
+        ..Default::default()
+    })
+}
+
+#[tauri::command]
+pub fn live_mirror_status(
+    serial: String,
+    state: State<'_, AppState>,
+) -> Result<LiveMirrorStatus, String> {
+    let serial = control_serial(&serial)?;
+    let mirror = {
+        let mirrors = state
+            .live_mirrors
+            .lock()
+            .map_err(|e| format!("状态锁异常: {e}"))?;
+        mirrors.get(&serial).cloned()
+    };
+    let Some(mirror) = mirror else {
+        return Ok(LiveMirrorStatus {
+            serial,
+            ..Default::default()
+        });
+    };
+    let mirror = mirror.lock().unwrap_or_else(|p| p.into_inner());
+    Ok(mirror.status())
+}
+
+/// 点击 / 滑动 / 文本 / 系统按键 / 旋转都走这里；参数在 Rust 侧校验后拼 adb 命令。
+#[tauri::command]
+pub fn live_input(
+    serial: String,
+    action: LiveInputAction,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let serial = control_serial(&serial)?;
+    let mirror = {
+        let mirrors = state
+            .live_mirrors
+            .lock()
+            .map_err(|e| format!("状态锁异常: {e}"))?;
+        mirrors.get(&serial).cloned()
+    };
+    let mirror = mirror.ok_or_else(|| "实时镜像未启动，请先开始实时操控".to_string())?;
+    let mirror = mirror.lock().unwrap_or_else(|p| p.into_inner());
+    mirror.input(&action)
 }
 
 fn network_info(id: &str, session: &NetworkSession) -> NetworkSessionInfo {

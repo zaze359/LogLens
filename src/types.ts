@@ -215,6 +215,35 @@ export interface ScreenRecordResult {
   elapsedSeconds: number
 }
 
+/** screenrecord H264 裸流解析出的一帧，data/description 均为不带前缀的 base64。 */
+export interface LiveFrame {
+  serial: string
+  codec: string
+  description: string
+  data: string
+  timestampUs: number
+  key: boolean
+  configChanged: boolean
+}
+
+/** 实时镜像的起停状态。error 非空表示设备侧已中断。 */
+export interface LiveMirrorStatus {
+  serial: string
+  running: boolean
+  codec: string
+  width: number
+  height: number
+  error: string
+}
+
+/** 发往设备的操控动作；kind 与 Rust 的 serde tag 一一对应。 */
+export type LiveInputAction =
+  | { kind: 'tap'; x: number; y: number }
+  | { kind: 'swipe'; x1: number; y1: number; x2: number; y2: number; durationMs: number }
+  | { kind: 'key'; code: number }
+  | { kind: 'text'; value: string }
+  | { kind: 'rotate'; rotation: number }
+
 /**
  * 设备抓取参数。只有一种模式：持续跟随的实时流。
  * `adb logcat` 启动时本身会先回放设备现有缓冲区，所以「已经发生的问题」也看得到。

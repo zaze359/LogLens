@@ -1,0 +1,8 @@
+{"file": ".trellis/spec/backend/directory-structure.md", "reason": "新增 livecontrol.rs 与命令注册的模块边界"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "设备错误需要 Result<_,String> 中文提示"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "子进程/线程生命周期与单测约束"}
+{"file": ".trellis/spec/frontend/component-guidelines.md", "reason": "新面板的 props/生命周期/样式约定"}
+{"file": ".trellis/spec/frontend/hook-guidelines.md", "reason": "Tauri 事件订阅与 unlisten 约定"}
+{"file": ".trellis/spec/frontend/type-safety.md", "reason": "Rust/TS 线类型镜像规则"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "跨层契约设计"}
+{"file": ".trellis/tasks/12-04-device-live-control/research/live-mirror-feasibility.md", "reason": "真机实测数据与技术约束"}

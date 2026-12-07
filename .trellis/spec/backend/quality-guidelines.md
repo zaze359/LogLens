@@ -68,6 +68,12 @@ cd .. && npm run build                             # frontend type check + bundl
   that skips it.
 - Startup calls `netcapture::heal_stale_proxies()` so a crash that skipped every hook cannot
   leave the phone offline.
+- A live screen mirror (`livecontrol.rs`) is another screenrecord owner and must be stopped
+  on every shutdown path. When several features on one device run `screenrecord`, guard both
+  directions if possible; at minimum the newer feature refuses to start while the older one
+  is running. Stop with a scoped pattern (`pkill -f 'screenrecord --output-format=h264'`) so
+  a sibling recorder is not killed, and restore persistent device settings (screen rotation)
+  that the feature changed.
 
 ### Threads and polling
 

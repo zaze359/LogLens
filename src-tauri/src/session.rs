@@ -5,6 +5,7 @@
 //! large result set does not re-evaluate the rules.
 
 use crate::logcat::{civil_from_days, days_from_civil};
+use crate::livecontrol::LiveMirror;
 use crate::model::{FilterSpec, LogEntry, NameCount, QueryResult, SearchHits, TimeTimeline};
 use crate::netcapture::{AnyCapture, ProxyGuard};
 use crate::network::NetworkRequest;
@@ -412,6 +413,9 @@ pub struct AppState {
     /// Device screen recordings, keyed by serial. At most one per device; each owns an adb
     /// child and a temporary MP4 on the device, so shutdown must finish every entry.
     pub recordings: Mutex<HashMap<String, ScreenRecording>>,
+    /// One live device mirror per serial. Each owns an adb child and a reader thread;
+    /// every shutdown path must stop it so no screenrecord survives the app.
+    pub live_mirrors: Mutex<HashMap<String, Arc<Mutex<LiveMirror>>>>,
     /// Serials whose proxy capture is *currently starting*. The duplicate check and the
     /// actual start are separated by several `adb` round trips, so without a reservation
     /// two near-simultaneous starts would both install a guard for the same device.
@@ -436,6 +440,7 @@ impl Default for AppState {
             network_sessions: Mutex::new(HashMap::new()),
             proxy_guards: Mutex::new(HashMap::new()),
             recordings: Mutex::new(HashMap::new()),
+            live_mirrors: Mutex::new(HashMap::new()),
             starting_proxies: Mutex::new(HashSet::new()),
             proxy_runtime: Arc::new(Mutex::new(ProxyRuntime::new())),
             import_cancels: Mutex::new(HashMap::new()),
@@ -493,6 +498,19 @@ impl AppState {
             if let Err(e) = recording.finish(true) {
                 crate::error_log::record_flow("device.record", "退出时保存录像失败", &e);
             }
+        }
+        // Take the mirrors out under the lock, then stop them without holding it:
+        // pkill / adb wait can take seconds and must not block another command.
+        let mirrors: Vec<Arc<Mutex<LiveMirror>>> = self
+            .live_mirrors
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .drain()
+            .map(|(_, mirror)| mirror)
+            .collect();
+        for mirror in mirrors {
+            let mut mirror = mirror.lock().unwrap_or_else(|p| p.into_inner());
+            mirror.stop();
         }
         let mut captures = self
             .network_captures

@@ -4,6 +4,7 @@ mod cdp;
 mod commands;
 mod config_store;
 mod error_log;
+mod livecontrol;
 mod logcat;
 mod model;
 mod netcapture;
@@ -46,6 +47,10 @@ pub fn run() {
             commands::poll_screen_recording,
             commands::stop_screen_recording,
             commands::cancel_screen_recording,
+            commands::start_live_mirror,
+            commands::stop_live_mirror,
+            commands::live_mirror_status,
+            commands::live_input,
             commands::start_device_stream,
             commands::poll_device_stream,
             commands::stop_device_stream,

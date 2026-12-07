@@ -37,6 +37,7 @@ src/
         ├── DeviceToolRail.vue    # Left icon rail: log / network
         ├── DeviceCaptureBar.vue  # Live capture status + stop button
         ├── DevicePickerDialog.vue# Connect/switch device
+        ├── DeviceLivePanel.vue   # H264 live mirror + touch/key control (WebCodecs canvas)
         ├── LogCaptureTab.vue     # "This device has no log yet" capture entry
         ├── NetworkCaptureTab.vue # Probe, CDP/proxy capture, request table, curl
         └── operations.ts         # DEVICE_OPERATIONS: the tool list rendered by rail/page

@@ -19,6 +19,7 @@ src-tauri/
     ├── session.rs           # LogSession (entries + match cache), NetworkSession, AppState
     ├── stream.rs            # Live `adb logcat` child process, reader threads, incremental parse
     ├── logcat.rs            # Logcat parser, continuation merging, facets, pid->package
+    ├── livecontrol.rs       # H264 live mirror: screenrecord stdout, AVCC frames, input commands
     ├── adb.rs               # adb discovery, command/arg builders, device parsing, probes
     ├── rules.rs             # Condition compilation, text matcher, quick filters, matching
     ├── config_store.rs      # rules.json load/save/normalise, builtin/user merge
@@ -45,6 +46,7 @@ src-tauri/
 | `model.rs` | Wire structs only | Behavior |
 | `session.rs` | Parsed entries, match cache, `AppState` maps, shutdown | Parsing, IPC concerns |
 | `stream.rs` | Child process + reader threads + `StreamBuffer` | Tauri types, session locking |
+| `livecontrol.rs` | Live screen mirror: adb child, H264→AVCC frames, input scripts | Vue state, log sessions |
 | `logcat.rs` / `adb.rs` | Pure parsing / pure process helpers; testable without a device | UI state |
 | `rules.rs` | Filter compilation and matching | Persistence |
 | `config_store.rs` | File persistence and normalisation | Rule semantics |
@@ -55,8 +57,8 @@ src-tauri/
 ### Dependency direction
 
 ```
-lib.rs -> commands.rs -> { session, stream, logcat, adb, rules, config_store, builtin,
-                           netcapture, netprobe, network, cdp, proxy, mitm, error_log }
+lib.rs -> commands.rs -> { session, stream, livecontrol, logcat, adb, rules, config_store,
+                           builtin, netcapture, netprobe, network, cdp, proxy, mitm, error_log }
 error_log.rs <- lib.rs (.setup installs its panic hook) and commands.rs (5 log commands)
 model.rs <- everyone (types only)
 ```

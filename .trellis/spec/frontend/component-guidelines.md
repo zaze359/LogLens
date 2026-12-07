@@ -124,6 +124,9 @@ const restoreTarget = computed(() => boundSerial.value || props.serial)
 - Something that leaves state on the device (proxy, port forward) must register teardown:
   `DevicePage.vue` registers `shutdownOperations` through `registerDeviceCleanup`, and also
   calls it in `onBeforeUnmount`.
+- A video stream is *not* like log capture: stop it when its panel becomes inactive or the
+  device disconnects. Only stateful-but-cheap panes (shell history, file browser, app filter)
+  keep running work alive across tab switches.
 
 ---
 

@@ -73,6 +73,24 @@ Only device selection and the active tool live in the global store.
 
 ---
 
+## Streaming Frame Events
+
+The device live-mirror panel (`DeviceLivePanel.vue`) consumes a high-frequency Tauri event
+stream (`device-live-frame`) instead of polling. Rules learned there:
+
+- Subscribe once in `onMounted`, keep both `unlisten` functions, call them in
+  `onBeforeUnmount`. Because listeners are async, mark the component disposed and drop
+  late-arriving unsubscribers as well.
+- Filter events by device serial **and** a local generation counter. A stale frame from a
+  previous device or a stopped mirror must never reach the current decoder.
+- A decoder is not a free buffer: drop incoming frames when `decodeQueueSize > 3`, and
+  `frame.close()` immediately after drawing. Otherwise the picture lags further behind
+  with every second.
+- Reconfigure the decoder only on `configChanged` / first frame; an SPS change mid-stream
+  (screen rotation) is the only reason to rebuild `description`.
+- Stop the backend stream when the pane becomes inactive or the device disconnects —
+  unlike log capture, a video stream must not keep running invisibly.
+
 ## Naming Conventions
 
 | Kind | Convention | Example |

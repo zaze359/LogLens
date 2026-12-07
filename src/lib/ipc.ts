@@ -15,6 +15,9 @@ import type {
   FileInfo,
   InstalledApp,
   FilterSpec,
+  LiveFrame,
+  LiveInputAction,
+  LiveMirrorStatus,
   OpenProgress,
   QueryResult,
   Rule,
@@ -135,6 +138,18 @@ export const ipc = {
     call<ScreenRecordResult>('stop_screen_recording', { serial }),
   cancelScreenRecording: (serial: string) =>
     call<void>('cancel_screen_recording', { serial }),
+
+  /** 实时镜像：帧与状态是后端推送，命令只负责起停与操控。 */
+  startLiveMirror: (serial: string, maxDimension: number, bitrateBps: number) =>
+    call<LiveMirrorStatus>('start_live_mirror', { serial, maxDimension, bitrateBps }),
+  stopLiveMirror: (serial: string) => call<LiveMirrorStatus>('stop_live_mirror', { serial }),
+  liveMirrorStatus: (serial: string) => call<LiveMirrorStatus>('live_mirror_status', { serial }),
+  liveInput: (serial: string, action: LiveInputAction) =>
+    call<void>('live_input', { serial, action: plain(action) }),
+  onLiveFrame: (handler: (frame: LiveFrame) => void) =>
+    listen<LiveFrame>('device-live-frame', (event) => handler(event.payload)),
+  onLiveStatus: (handler: (status: LiveMirrorStatus) => void) =>
+    listen<LiveMirrorStatus>('device-live-status', (event) => handler(event.payload)),
 
   startDeviceStream: (options: DeviceCaptureOptions) =>
     call<FileInfo>('start_device_stream', { options: plain(options) }),
