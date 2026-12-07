@@ -124,6 +124,8 @@ button { cursor: pointer; }
 }
 .side-workspace:hover { background: var(--bg-2); }
 .side-workspace.on { background: var(--accent-soft); border-color: var(--accent); }
+/* 设备工作区的选中态由内部子项（设备控制 / 网络请求…）表达，外层标签不再套蓝框蓝底，避免两处选中态叠加。 */
+.side-workspace.side-device-head.on { background: transparent; border-color: transparent; }
 .side-workspace-main {
   display: flex; align-items: center; gap: 7px; flex: 1; min-width: 0;
   height: 30px; padding: 0 7px; border: 0; background: none;

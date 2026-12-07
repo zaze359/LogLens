@@ -155,7 +155,7 @@ function isDeviceActive(serial: string): boolean {
 
     <div class="side-list">
       <div v-for="serial in visibleDevices" :key="serial" class="workspace-group">
-        <div class="side-workspace" :class="{ on: isDeviceActive(serial) }">
+        <div class="side-workspace side-device-head" :class="{ on: isDeviceActive(serial) }">
           <button
             class="side-workspace-main"
             :title="`设备工作区：${deviceLabel(serial)}（${serial}）`"
