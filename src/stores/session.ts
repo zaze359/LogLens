@@ -901,6 +901,23 @@ export function deviceBySerial(serial: string): AdbDevice | null {
   return store.devices.find((d) => d.serial === serial) || null
 }
 
+/** adb 状态文案：选择器、设备头部、工作区列表共用一处，避免三份措辞各自漂移。 */
+export function deviceStateLabel(device: AdbDevice | null): string {
+  if (!device) return '已断开'
+  switch (device.state) {
+    case 'device':
+      return '已授权'
+    case 'unauthorized':
+      return '未授权'
+    case 'offline':
+      return '离线'
+    case 'no permissions':
+      return '无权限'
+    default:
+      return device.state || '未知'
+  }
+}
+
 /**
  * Reads adb status and the device list into the global store. Runs on startup and whenever
  * the picker opens or `刷新设备` is clicked — never per workspace, so the list is always
@@ -1054,14 +1071,31 @@ export async function closeDeviceWorkspace(serial: string): Promise<void> {
   store.deviceView = stillShowing && !!next
 }
 
-/** Connect / switch device. The only place a device gets picked. */
-export function openDevicePicker(): void {
+/**
+ * 连接 / 切换设备的唯一入口。
+ *
+ * 先刷新一次 adb，判断用的是当前状态：若只有一台可用设备、且它已经有工作区（之前选过），
+ * 直接切过去，省掉「唯一设备还要再点一次」的多余步骤；其余情况才打开选择器。
+ */
+let pickerOpening = false
+export async function openDevicePicker(): Promise<void> {
   if (!store.tauriReady) {
     setNotice('请在 Tauri 客户端中连接设备')
     return
   }
-  store.devicePicker = true
-  void refreshDevices()
+  if (pickerOpening) return
+  pickerOpening = true
+  try {
+    await refreshDevices()
+    const ready = store.devices.filter((device) => device.state === 'device')
+    if (ready.length === 1 && store.deviceWorkspaces.includes(ready[0].serial)) {
+      showDeviceWorkspace(ready[0].serial)
+      return
+    }
+    store.devicePicker = true
+  } finally {
+    pickerOpening = false
+  }
 }
 
 export function closeDevicePicker(): void {

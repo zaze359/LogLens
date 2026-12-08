@@ -6,6 +6,7 @@ import {
   closeTab,
   deviceBySerial,
   deviceOp,
+  deviceStateLabel,
   openErrorLog,
   openJsonPanel,
   openProxyPanel,
@@ -57,6 +58,11 @@ const noMatches = computed<boolean>(
 
 function deviceLabel(serial: string): string {
   return deviceBySerial(serial)?.model || serial
+}
+
+/** 工作区列表自带连接状态，不用点进设备页才知道它还连不连着。 */
+function deviceReady(serial: string): boolean {
+  return deviceBySerial(serial)?.state === 'device'
 }
 
 function tabBadge(tab: SessionTab): string {
@@ -158,7 +164,7 @@ function isDeviceActive(serial: string): boolean {
         <div class="side-workspace side-device-head" :class="{ on: isDeviceActive(serial) }">
           <button
             class="side-workspace-main"
-            :title="`设备工作区：${deviceLabel(serial)}（${serial}）`"
+            :title="`设备工作区：${deviceLabel(serial)}（${serial}）· ${deviceStateLabel(deviceBySerial(serial))}`"
             @click="showDeviceWorkspace(serial)"
           >
             <svg viewBox="0 0 20 20" aria-hidden="true">
@@ -166,7 +172,10 @@ function isDeviceActive(serial: string): boolean {
               <path d="M9 5h2M9 15h2" stroke-linecap="round" />
             </svg>
             <span class="side-workspace-name">{{ deviceLabel(serial) }}</span>
-            <span class="side-workspace-badge">设备</span>
+            <span class="side-workspace-state" :class="{ warn: !deviceReady(serial) }">
+              <span class="side-state-dot" aria-hidden="true" />
+              {{ deviceStateLabel(deviceBySerial(serial)) }}
+            </span>
           </button>
           <button
             class="side-workspace-close"

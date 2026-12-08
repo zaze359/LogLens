@@ -1,6 +1,11 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { closeDeviceWorkspace, deviceBySerial, reconnectDevice } from '../../stores/session'
+import {
+  closeDeviceWorkspace,
+  deviceBySerial,
+  deviceStateLabel,
+  reconnectDevice
+} from '../../stores/session'
 
 /**
  * 设备层的头部 —— 只管「这台设备连没连上、怎么连回来、怎么关掉工作区」。
@@ -15,15 +20,7 @@ const device = computed(() => deviceBySerial(props.serial))
 const deviceReady = computed(() => device.value?.state === 'device')
 const deviceName = computed(() => device.value?.model || props.serial)
 
-const stateText = computed(() => {
-  const d = device.value
-  if (!d) return '已断开'
-  if (d.state === 'device') return '已授权'
-  if (d.state === 'unauthorized') return '未授权'
-  if (d.state === 'offline') return '离线'
-  if (d.state === 'no permissions') return '无权限'
-  return d.state
-})
+const stateText = computed(() => deviceStateLabel(device.value))
 
 const reconnecting = ref(false)
 async function reconnect(): Promise<void> {

@@ -137,6 +137,13 @@ button { cursor: pointer; }
 }
 .side-workspace-badge { flex: none; color: var(--text-faint); font-size: 10.5px; }
 .side-workspace.on .side-workspace-badge { color: var(--accent); }
+/* 设备工作区的连接状态：绿点 = adb 已授权，黄点 = 未授权 / 离线 / 已断开。 */
+.side-workspace-state {
+  flex: none; display: inline-flex; align-items: center; gap: 4px;
+  color: var(--ok); font-size: 10.5px;
+}
+.side-workspace-state.warn { color: var(--warning); }
+.side-state-dot { width: 5px; height: 5px; flex: none; border-radius: 50%; background: currentColor; }
 .side-workspace-close {
   flex: none; width: 22px; height: 24px; margin-right: 3px; padding: 0;
   border: 0; border-radius: 5px; background: transparent;

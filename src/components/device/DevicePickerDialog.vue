@@ -2,6 +2,7 @@
 import { computed } from 'vue'
 import {
   closeDevicePicker,
+  deviceStateLabel,
   openDeviceWorkspace,
   refreshDevices,
   setNotice,
@@ -24,25 +25,10 @@ function label(device: AdbDevice): string {
   return device.model || device.serial
 }
 
-function stateLabel(state: string): string {
-  switch (state) {
-    case 'device':
-      return '已授权'
-    case 'unauthorized':
-      return '未授权'
-    case 'offline':
-      return '离线'
-    case 'no permissions':
-      return '无权限'
-    default:
-      return state || '未知'
-  }
-}
-
 /** Picking a device creates its workspace (or focuses the one it already has). */
 function choose(device: AdbDevice): void {
   if (device.state !== 'device') {
-    setNotice(`${label(device)} 当前是「${stateLabel(device.state)}」，先在手机上授权再选择`)
+    setNotice(`${label(device)} 当前是「${deviceStateLabel(device)}」，先在手机上授权再选择`)
     return
   }
   openDeviceWorkspace(device.serial)
@@ -111,7 +97,7 @@ function isOpen(serial: string): boolean {
                 <span class="mono muted">{{ device.serial }}</span>
                 <div class="spacer" />
                 <span class="device-item-state" :class="{ warn: device.state !== 'device' }">
-                  {{ stateLabel(device.state) }}
+                  {{ deviceStateLabel(device) }}
                 </span>
                 <span v-if="isOpen(device.serial)" class="device-item-current">已打开</span>
               </button>

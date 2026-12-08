@@ -36,7 +36,9 @@ const importBusy = computed(() => !!store.importTask)
 
         <button
           class="welcome-card"
-          title="选择一台 Android 设备，打开设备工作区（设备控制 / 设备日志 / 网络请求）"
+          :title="store.devicesLoading
+            ? '正在检测 adb 设备…'
+            : '选择一台 Android 设备，打开设备工作区（设备控制 / 设备日志 / 网络请求）'"
           @click="openDevicePicker"
         >
           <span class="welcome-card-icon" aria-hidden="true">
@@ -45,9 +47,9 @@ const importBusy = computed(() => !!store.importTask)
               <path d="M10 5h4M10 19h4" stroke-linecap="round" />
             </svg>
           </span>
-          <span class="welcome-card-title">连接设备</span>
+          <span class="welcome-card-title">{{ store.devicesLoading ? '检测设备中…' : '连接设备' }}</span>
           <span class="welcome-card-desc">通过 adb 实时抓取日志，或做网络抓包</span>
-          <span class="welcome-card-cta">选择设备 →</span>
+          <span class="welcome-card-cta">{{ store.devicesLoading ? '检测中…' : '选择设备 →' }}</span>
         </button>
       </div>
 
