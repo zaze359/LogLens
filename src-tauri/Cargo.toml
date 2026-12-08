@@ -1,6 +1,6 @@
 [package]
 name = "log-analyse"
-version = "0.1.0"
+version = "0.1.2"
 description = "Desktop client for analysing collected logs"
 authors = ["Zhao Zhen"]
 edition = "2021"

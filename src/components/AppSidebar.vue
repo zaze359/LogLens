@@ -14,7 +14,9 @@ import {
   setDeviceOp,
   showDeviceWorkspace,
   showNewWorkspace,
-  store
+  store,
+  updatePercent,
+  updateProgressText
 } from '../stores/session'
 import type { SessionTab } from '../stores/session'
 import { DEVICE_OPERATIONS } from './device/operations'
@@ -35,9 +37,31 @@ const newPanelActive = computed<boolean>(
     (!store.deviceView && store.tabs.length === 0 && store.deviceWorkspaces.length === 0)
 )
 
+/** 左下角的一行状态：检查 → 下载 → 已下载待安装 → 安装中，失败单独标出。 */
+const updateText = computed<string>(() => {
+  const u = store.update
+  if (u.installed) return '安装中…'
+  if (u.downloading) return u.available ? `↓ ${u.available.version} ${u.total ? `${updatePercent.value}%` : '…'}` : '下载中…'
+  if (u.ready) return `${u.available?.version ?? ''} 已下载`
+  if (u.checking) return '检查中…'
+  if (u.available) return `新版本 ${u.available.version}`
+  if (u.error && u.errorScope === 'download') return '下载失败'
+  return ''
+})
+
+const updateFailed = computed<boolean>(
+  () => !store.update.downloading && !!store.update.error && store.update.errorScope === 'download'
+)
+
 const updateTitle = computed<string>(() => {
-  const found = store.update.available
-  return found ? `发现新版本 ${found.version}，点击查看` : '查看版本并检查更新'
+  const u = store.update
+  if (u.installed) return '正在安装新版本，完成后将重启'
+  if (u.downloading) return `正在下载 ${u.available?.version ?? '新版本'}：${updateProgressText.value}`
+  if (u.ready) return `${u.available?.version ?? '新版本'} 已下载完成，点击安装并重启`
+  if (u.checking) return '正在检查更新…'
+  if (u.available) return `发现新版本 ${u.available.version}，点击查看或安装`
+  if (u.error && u.errorScope === 'download') return `更新下载失败：${u.error}\n点击查看或重试`
+  return '查看版本并检查更新，发现新版本会自动下载'
 })
 
 function matches(label: string): boolean {
@@ -234,11 +258,23 @@ function isDeviceActive(serial: string): boolean {
     </div>
 
     <div class="side-footer">
-      <button class="side-version" :title="updateTitle" @click="openUpdatePanel">
+      <button
+        class="side-version"
+        :class="{ 'is-active': !!updateText, 'is-error': updateFailed }"
+        :title="updateTitle"
+        @click="openUpdatePanel"
+      >
         <span class="mono">v{{ store.appVersion || '—' }}</span>
-        <span v-if="store.update.available" class="update-dot" />
+        <span v-if="updateText" class="side-update-state">{{ updateText }}</span>
+        <span v-else-if="store.update.available" class="update-dot" />
       </button>
-      <span class="side-footer-note">日志仅在本地解析</span>
+      <span v-if="!updateText" class="side-footer-note">日志仅在本地解析</span>
+      <span v-if="store.update.downloading" class="side-update-track" aria-hidden="true">
+        <span
+          :class="{ indeterminate: !store.update.total }"
+          :style="{ width: store.update.total ? `${updatePercent}%` : undefined }"
+        />
+      </span>
     </div>
   </aside>
 </template>

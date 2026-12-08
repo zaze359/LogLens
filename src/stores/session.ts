@@ -161,9 +161,13 @@ export interface UpdateStatus {
   downloading: boolean
   downloaded: number
   total: number
+  /** 包已下载完成，等待用户确认安装；与 `installed` 分开，避免自动下载直接重启应用。 */
+  ready: boolean
   /** 已下载并安装，等待重启生效。 */
   installed: boolean
   error: string
+  /** 失败发生在哪一步，左下角据此区分「检查失败 / 下载失败 / 安装失败」。 */
+  errorScope: '' | 'check' | 'download' | 'install'
 }
 
 export interface AppState {
@@ -281,8 +285,10 @@ export const store = reactive<AppState>({
     downloading: false,
     downloaded: 0,
     total: 0,
+    ready: false,
     installed: false,
-    error: ''
+    error: '',
+    errorScope: ''
   },
   tabs: [],
   activeId: '',
@@ -428,9 +434,45 @@ export function closeProxyPanel(): void {
 
 /**
  * 插件返回的 Update 带 native 句柄，不能放进 reactive state；面板只读 store 里的纯数据，
- * 安装时再用这个变量。
+ * 下载/安装时再用这个变量。
  */
 let pendingUpdate: Update | null = null
+
+/** 下载进度百分比。服务器没给 Content-Length 时返回 0，由 UI 按不确定进度显示。 */
+export const updatePercent = computed<number>(() => {
+  const { downloaded, total } = store.update
+  if (!total) return 0
+  return Math.min(100, Math.round((downloaded / total) * 100))
+})
+
+/** 更新面板与左下角版本处共用的进度文案，避免两处对同一个状态给出不同说法。 */
+export const updateProgressText = computed<string>(() => {
+  const { downloaded, total, ready, installed } = store.update
+  if (installed) return '安装中…'
+  if (ready && !total) return '已下载完成'
+  if (!total) return '下载中…'
+  const mb = (bytes: number) => `${(bytes / 1024 / 1024).toFixed(1)} MB`
+  const text = `${mb(downloaded)} / ${mb(total)} · ${updatePercent.value}%`
+  return ready ? `已下载完成（${text}）` : text
+})
+
+const UPDATE_CHECK_DELAY_MS = 3000
+const UPDATE_CHECK_INTERVAL_MS = 30 * 60 * 1000
+let firstCheckTimer: number | null = null
+let checkIntervalTimer: number | null = null
+
+/**
+ * 启动后错开首屏检查一次，之后每半小时复查。下载失败时下一次复查会重试同一个版本，
+ * 不需要用户重新点「检查更新」。两个句柄留在这里，模块与窗口同生命周期。
+ */
+function startUpdateChecks(): void {
+  if (firstCheckTimer !== null || checkIntervalTimer !== null) return
+  firstCheckTimer = window.setTimeout(() => {
+    firstCheckTimer = null
+    void checkUpdate(false)
+  }, UPDATE_CHECK_DELAY_MS)
+  checkIntervalTimer = window.setInterval(() => void checkUpdate(false), UPDATE_CHECK_INTERVAL_MS)
+}
 
 export function openUpdatePanel(): void {
   store.updateOpen = true
@@ -442,27 +484,42 @@ export function closeUpdatePanel(): void {
 }
 
 /**
- * 检查更新。`manual` 区分「用户点的」和「启动时静默跑的」：手动检查要把结果说清楚
- * （已是最新 / 失败原因），静默检查只在发现新版本时留下记录。
+ * 检查更新。`manual` 区分「用户点的」和「定时静默跑的」：手动检查要把结果说清楚
+ * （已是最新 / 失败原因），静默检查只在发现新版本时留下记录。发现新版本后直接触发
+ * 后台下载；安装和重启仍由用户确认，绝不在用户看日志时把应用重启掉。
  */
 export async function checkUpdate(manual: boolean): Promise<void> {
-  if (!store.tauriReady || store.update.checking || store.update.downloading) return
+  if (!store.tauriReady || store.update.checking || store.update.downloading || store.update.installed) return
   store.update.checking = true
   store.update.error = ''
+  store.update.errorScope = ''
   try {
     const found = await checkForUpdate()
     store.update.checked = true
     if (found) {
-      pendingUpdate = found
+      const sameVersion = !!pendingUpdate && store.update.available?.version === found.version
+      if (!sameVersion) {
+        // 换版本时释放上一个 native 句柄及其下载缓存；兼容手点的重复检查，同版本不打断下载。
+        if (pendingUpdate) void pendingUpdate.close().catch(() => {})
+        pendingUpdate = found
+        store.update.ready = false
+        store.update.installed = false
+        store.update.downloaded = 0
+        store.update.total = 0
+      }
       store.update.available = {
         version: found.version,
         notes: found.body ?? '',
         date: found.date ?? ''
       }
       reportClientFlow('app.update.check', `发现新版本 ${found.version}`, '')
+      void downloadUpdate()
     } else {
+      if (pendingUpdate) void pendingUpdate.close().catch(() => {})
       pendingUpdate = null
       store.update.available = null
+      store.update.ready = false
+      store.update.installed = false
       if (manual) setNotice('当前已是最新版本')
     }
   } catch (e) {
@@ -471,6 +528,7 @@ export async function checkUpdate(manual: boolean): Promise<void> {
     const message = errorMessage(e)
     if (manual) {
       store.update.error = message
+      store.update.errorScope = 'check'
       reportClientError('warn', 'update', 'app.update.check', message)
     }
   } finally {
@@ -478,28 +536,50 @@ export async function checkUpdate(manual: boolean): Promise<void> {
   }
 }
 
-/** 下载并安装挂起的更新，完成后重启客户端使新版本生效。 */
-export async function installUpdate(): Promise<void> {
-  if (!store.tauriReady || !pendingUpdate || store.update.downloading) return
+/** 后台下载挂起的更新。下载失败只留界面提示和流程日志，不制造诊断日志未读。 */
+export async function downloadUpdate(): Promise<void> {
+  if (!store.tauriReady || !pendingUpdate || store.update.downloading || store.update.ready || store.update.installed) return
   store.update.downloading = true
   store.update.error = ''
+  store.update.errorScope = ''
   store.update.downloaded = 0
   store.update.total = 0
   try {
-    await pendingUpdate.downloadAndInstall((event) => {
+    await pendingUpdate.download((event) => {
       if (event.event === 'Started') {
         store.update.total = event.data.contentLength ?? 0
       } else if (event.event === 'Progress') {
         store.update.downloaded += event.data.chunkLength
-      } else {
-        store.update.installed = true
       }
     })
+    store.update.ready = true
+    reportClientFlow('app.update.download', `已下载 ${store.update.available?.version ?? '新版本'}`)
+  } catch (e) {
+    const message = errorMessage(e)
+    store.update.error = message
+    store.update.errorScope = 'download'
+    reportClientFlow('app.update.download', `下载失败：${message}`)
+  } finally {
+    store.update.downloading = false
+  }
+}
+
+/** 安装已下载（或先补下载）的更新，完成后重启客户端使新版本生效。 */
+export async function installUpdate(): Promise<void> {
+  if (!store.tauriReady || !pendingUpdate || store.update.downloading || store.update.installed) return
+  if (!store.update.ready) await downloadUpdate()
+  if (!store.update.ready) return
+  store.update.installed = true
+  store.update.error = ''
+  store.update.errorScope = ''
+  try {
+    await pendingUpdate.install()
     reportClientFlow('app.update.install', `已安装 ${store.update.available?.version ?? '新版本'}`)
     await relaunch()
   } catch (e) {
+    store.update.installed = false
     store.update.error = errorMessage(e)
-    store.update.downloading = false
+    store.update.errorScope = 'install'
     reportClientError('error', 'update', 'app.update.install', errorMessage(e))
   }
 }
@@ -618,8 +698,8 @@ export async function init(): Promise<void> {
     // The proxy lives in the backend, so it may still be running from before a reload.
     void refreshProxyServer()
     void getVersion().then((v) => (store.appVersion = v)).catch(() => {})
-    // 启动后静默检查一次更新：不阻塞首屏，失败也不打扰（离线、还没发版都算正常）。
-    window.setTimeout(() => void checkUpdate(false), 3000)
+    // 启动后自动检查并下载更新：不阻塞首屏，失败也不打扰（离线、还没发版都算正常）。
+    startUpdateChecks()
   } catch (e) {
     store.error = errorMessage(e)
   }

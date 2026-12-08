@@ -161,6 +161,7 @@ button { cursor: pointer; }
 .side-subitem.on { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
 .side-empty { padding: 10px 8px; color: var(--text-faint); font-size: 11.5px; text-align: center; }
 .side-footer {
+  position: relative;
   flex: none; display: flex; align-items: center; justify-content: space-between;
   height: 36px; padding: 0 14px; border-top: 1px solid var(--border);
 }
@@ -169,6 +170,17 @@ button { cursor: pointer; }
   border: 0; border-radius: 5px; background: transparent; color: var(--text-dim); font-size: 11px;
 }
 .side-version:hover { color: var(--text); }
+.side-version.is-active, .side-version.is-active .side-update-state { color: var(--accent); }
+.side-version.is-error, .side-version.is-error .side-update-state { color: var(--danger); }
+.side-update-state { font-size: 10.5px; white-space: nowrap; }
+/* 左下角版本处的下载进度：贴着底边的一条细线，不占侧栏高度，也不挤掉状态文字。 */
+.side-update-track {
+  position: absolute; left: 0; right: 0; bottom: 0; height: 2px;
+  background: var(--bg-2); pointer-events: none;
+}
+.side-update-track > span {
+  display: block; height: 100%; background: var(--accent); transition: width .2s ease;
+}
 .side-footer-note { color: var(--text-faint); font-size: 10.5px; }
 
 /* ---------- generic controls ---------- */
@@ -589,6 +601,15 @@ mark { background: rgba(250, 204, 21, .3); color: #ffe9a3; border-radius: 2px; }
 .update-progress-bar span {
   display: block; width: 0; height: 100%; background: var(--accent);
   transition: width .2s ease;
+}
+/* 服务器没给 Content-Length 时用往复扫动表示「在下载，但不知道总长」。 */
+.update-progress-bar span.indeterminate, .side-update-track > span.indeterminate {
+  width: 35% !important; transition: none;
+  animation: update-indeterminate 1.1s ease-in-out infinite;
+}
+@keyframes update-indeterminate {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(300%); }
 }
 .cond-row {
   display: flex; gap: 6px; align-items: center; padding: 8px;

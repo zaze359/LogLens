@@ -1,27 +1,21 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { checkUpdate, closeUpdatePanel, installUpdate, store } from '../stores/session'
+import {
+  checkUpdate,
+  closeUpdatePanel,
+  installUpdate,
+  store,
+  updatePercent,
+  updateProgressText
+} from '../stores/session'
 
-/** 进度条宽度：服务器没给总长度时退化成不确定进度（0%，但按钮文案说明在下载）。 */
-const percent = computed<number>(() => {
-  const { downloaded, total } = store.update
-  if (!total) return 0
-  return Math.min(100, Math.round((downloaded / total) * 100))
-})
-
-function mb(bytes: number): string {
-  return `${(bytes / 1024 / 1024).toFixed(1)} MB`
-}
-
-const progressText = computed<string>(() => {
-  const { downloaded, total } = store.update
-  if (!total) return '下载中…'
-  return `${mb(downloaded)} / ${mb(total)} · ${percent.value}%`
-})
+/** 进度条宽度：服务器没给总长度时退化成不确定进度（0%，但文案说明在下载）。 */
+const percent = updatePercent
+const progressText = updateProgressText
 
 const idleHint = computed<string>(() => {
   if (store.update.checked) return '当前已是最新版本。'
-  return '启动时会自动检查一次；也可以现在手动检查。'
+  return '启动时会自动检查并下载新版本；也可以现在手动检查。'
 })
 </script>
 
@@ -56,12 +50,18 @@ const idleHint = computed<string>(() => {
           <p v-if="store.update.available.notes" class="empty-hint update-notes">
             {{ store.update.available.notes }}
           </p>
-          <div v-if="store.update.downloading || store.update.installed" class="update-progress">
+          <div v-if="store.update.downloading || store.update.ready || store.update.installed" class="update-progress">
             <div class="update-progress-bar">
-              <span :style="{ width: `${percent}%` }" />
+              <span
+                :class="{ indeterminate: !store.update.total }"
+                :style="{ width: store.update.total ? `${percent}%` : undefined }"
+              />
             </div>
             <span class="muted mono">{{ progressText }}</span>
           </div>
+          <p v-if="store.update.ready && !store.update.installed" class="empty-hint">
+            新版本已下载完成，点击「安装并重启」即可生效。
+          </p>
           <p v-if="store.update.installed" class="empty-hint">安装完成，正在重启…</p>
         </template>
 
@@ -84,8 +84,9 @@ const idleHint = computed<string>(() => {
           :disabled="store.update.downloading || store.update.installed"
           @click="installUpdate"
         >
-          <template v-if="store.update.installed">重启中…</template>
+          <template v-if="store.update.installed">安装中…</template>
           <template v-else-if="store.update.downloading">下载中…</template>
+          <template v-else-if="store.update.ready">安装并重启 {{ store.update.available.version }}</template>
           <template v-else>下载并安装 {{ store.update.available.version }}</template>
         </button>
       </div>
