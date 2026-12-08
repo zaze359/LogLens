@@ -727,12 +727,12 @@ fn read_response_head<S: Read>(stream: &mut S) -> Result<Vec<u8>, String> {
     loop {
         let n = stream
             .read(&mut byte)
-            .map_err(|e| format!("读取上游响应头失败: {e}"))?;
+            .map_err(|e| format!("读取上游响应头失败: {e}（已收 {} 字节）", head.len()))?;
         if n == 0 {
             return Err(if head.is_empty() {
-                "上游未返回任何响应".to_string()
+                "上游未返回任何响应（连接关闭，0 字节）".to_string()
             } else {
-                "上游响应头不完整".to_string()
+                format!("上游响应头不完整（连接关闭，已收 {} 字节）", head.len())
             });
         }
         head.push(byte[0]);
@@ -740,7 +740,7 @@ fn read_response_head<S: Read>(stream: &mut S) -> Result<Vec<u8>, String> {
             return Ok(head);
         }
         if head.len() > MAX_HEAD {
-            return Err("上游响应头过大".to_string());
+            return Err(format!("上游响应头过大（已收 {} 字节）", head.len()));
         }
     }
 }
@@ -897,6 +897,19 @@ fn write_error_response<W: Write>(client: &mut W, status: &str, message: &str) {
     let _ = client.flush();
 }
 
+/// 给上游失败原因补上定位信息：目标和等待时长。
+/// 光说「上游未返回任何响应」无法区分「服务挂了」和「代理自己等超时」，
+/// 表格一行塞不下完整上下文，就把关键数字挤进 reason，由 title 与详情面板承载全文。
+/// `bytes` 为 Some 时追加已读字节数（响应头阶段自己已写进 reason，这里传 None 避免重复）。
+fn failure_detail(started: f64, host: &str, port: u16, bytes: Option<u64>, reason: &str) -> String {
+    let waited = ((now_millis() - started).max(0.0) * 1000.0) as u32;
+    let mut out = format!("{reason} | 目标 {host}:{port} | 等待 {waited}ms");
+    if let Some(bytes) = bytes {
+        out.push_str(&format!(" | 已发 {bytes} 字节"));
+    }
+    out
+}
+
 /// Where one HTTP exchange leaves a connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Exchange {
@@ -997,7 +1010,8 @@ where
 
     let mut upstream = match open_upstream(&host, port) {
         Ok(stream) => stream,
-        Err(reason) => {
+        Err(e) => {
+            let reason = failure_detail(started, &host, port, None, &e);
             write_gateway_error(client, &reason);
             return Err(reason);
         }
@@ -1024,7 +1038,13 @@ where
         .write_all(forward.as_bytes())
         .and_then(|_| upstream.write_all(&body))
     {
-        let reason = format!("转发请求失败: {e}");
+        let reason = failure_detail(
+            started,
+            &host,
+            port,
+            Some((forward.len() + body.len()) as u64),
+            &format!("转发请求失败: {e}"),
+        );
         write_gateway_error(client, &reason);
         return Err(reason);
     }
@@ -1032,15 +1052,22 @@ where
     let response_head = match read_response_head(&mut upstream) {
         Ok(head) => head,
         Err(e) => {
-            write_gateway_error(client, &e);
-            return Err(e);
+            let reason = failure_detail(started, &host, port, None, &e);
+            write_gateway_error(client, &reason);
+            return Err(reason);
         }
     };
     let head_text = String::from_utf8_lossy(&response_head[..response_head.len() - 4]);
     let mut lines = head_text.split("\r\n");
     let status_line = lines.next().unwrap_or("");
     if !status_line.starts_with("HTTP/") {
-        let reason = format!("上游返回了非法状态行: {status_line}");
+        let reason = failure_detail(
+            started,
+            &host,
+            port,
+            Some(response_head.len() as u64),
+            &format!("上游返回了非法状态行: {status_line}"),
+        );
         write_gateway_error(client, &reason);
         return Err(reason);
     }
@@ -1092,12 +1119,24 @@ where
     let mut captured = BodyCapture::default();
     let mut total = 0u64;
     if !no_body {
-        if chunked_response {
-            relay_chunked(&mut upstream, client, &mut captured, &mut total)?;
+        // The head is already on the wire, so a body failure cannot become a 502 — it is
+        // recorded as a failed row instead. Still carry the same context as every other
+        // upstream failure, otherwise the reader only sees a bare read error.
+        let relayed = if chunked_response {
+            relay_chunked(&mut upstream, client, &mut captured, &mut total)
         } else if let Some(length) = response_length {
-            relay_exact(&mut upstream, client, length, &mut captured, &mut total)?;
+            relay_exact(&mut upstream, client, length, &mut captured, &mut total)
         } else {
-            relay_until_eof(&mut upstream, client, &mut captured, &mut total)?;
+            relay_until_eof(&mut upstream, client, &mut captured, &mut total)
+        };
+        if let Err(e) = relayed {
+            return Err(failure_detail(
+                started,
+                &host,
+                port,
+                None,
+                &format!("读取上游响应体失败（已转给客户端 {total} 字节）: {e}"),
+            ));
         }
     }
     let _ = client.flush();
@@ -1730,6 +1769,7 @@ fn handle_connection(
     offset_secs: i32,
     decrypt: Option<Arc<Decrypt>>,
 ) {
+    let connected = now_millis();
     proxy_log(offset_secs, &format!("{source}: 连接建立"));
     // `read_head` no longer owns the timeout policy: the plain socket needs a 10s budget for
     // the request head, while a TLS-terminated stream keeps whatever its handshake set.
@@ -1800,12 +1840,16 @@ fn handle_connection(
         } else {
             ("http".to_string(), target.clone(), target.clone())
         };
-        let mut request = make_request(offset_secs, now_millis());
+        // Use the connection start (not the failure moment) so a 5s upstream wait shows
+        // 5000ms here too, matching the "等待 Nms" in the reason. A failed row with 0ms
+        // used to make the table contradict its own error text.
+        let mut request = make_request(offset_secs, connected);
         request.method = method;
         request.url = target;
         request.host = host;
         request.path = path;
         request.scheme = scheme;
+        request.duration_ms = ((now_millis() - connected).max(0.0) * 1000.0) as u32;
         request.error = reason;
         redact(&mut request);
         push_request(&shared, request);
@@ -3308,8 +3352,29 @@ mod tests {
         let text = String::from_utf8_lossy(&response);
         assert!(text.starts_with("HTTP/1.1 502 Bad Gateway"), "{text}");
         assert!(text.contains("代理无法从上游取得响应"), "{text}");
+        // A bare "上游未返回任何响应" told the reader nothing. The 502 body must carry
+        // the target, the wait and the byte count so the failure is diagnosable. Dropping
+        // the socket can surface as either EOF or RST, so assert the shared context only.
+        assert!(text.contains(&format!("目标 127.0.0.1:{}", addr.port())), "{text}");
+        assert!(text.contains("等待 "), "{text}");
+        assert!(text.contains("0 字节"), "{text}");
         handle.join().unwrap();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn failure_detail_carries_target_wait_and_bytes() {
+        let detail = failure_detail(
+            now_millis() - 250.0,
+            "jzjx-api-test.hailiangjy.com",
+            80,
+            Some(12),
+            "上游未返回任何响应",
+        );
+        assert!(detail.starts_with("上游未返回任何响应"), "{detail}");
+        assert!(detail.contains("目标 jzjx-api-test.hailiangjy.com:80"), "{detail}");
+        assert!(detail.contains("等待 "), "{detail}");
+        assert!(detail.contains("已发 12 字节"), "{detail}");
     }
 
     #[test]
