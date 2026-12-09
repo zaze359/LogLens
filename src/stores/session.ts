@@ -849,19 +849,28 @@ export function closeTab(id: string): void {
   }
 }
 
-/** Open a session as a new tab and focus it. `stream` is set for live captures. */
-async function openTab(info: FileInfo, stream: DeviceStreamInfo | null): Promise<void> {
+/** Open a session as a new tab and focus it. `stream` is set for live captures.
+ *
+ *  `filter` / `activeRuleId` are only supplied when a capture is being restarted: the old
+ *  tab is closed first, and its view state must survive into the new session.
+ */
+async function openTab(
+  info: FileInfo,
+  stream: DeviceStreamInfo | null,
+  filter: FilterSpec | null = null,
+  activeRuleId = ''
+): Promise<void> {
   const tab: SessionTab = {
     id: info.sessionId,
     title: info.fileName,
     source: info.source,
     info,
-    filter: emptyFilter(),
+    filter: filter ? clone(filter) : emptyFilter(),
     result: null,
     entries: [],
     timeline: null,
     selected: null,
-    activeRuleId: '',
+    activeRuleId,
     testCount: null,
     scrollTop: 0,
     stream,
@@ -1212,7 +1221,19 @@ export async function startDeviceStream(options: DeviceCaptureOptions): Promise<
   // 一份日志。上一次停止后留下的标签已经不可达，却仍占着 4 个名额中的一个；反复
   // 「开始 / 停止」会攒出看不见的标签，用户看到的就是「只有 2 个窗口却显示 4/4」。
   // 开始新抓取就丢掉这台设备的旧日志，保证一个设备只占一个名额。
-  for (const previous of store.tabs.filter((tab) => tab.info.device === options.serial)) {
+  // 但先留住旧日志上的筛选：关掉当前标签会走 clearView() 把 store.filter 清空，
+  // 新标签再按空筛选打开，用户点「重新开始」就等于被强制清掉了所有筛选条件。
+  const previousTabs = store.tabs.filter((tab) => tab.info.device === options.serial)
+  const carryTab = previousTabs.find((tab) => tab.id === store.activeId) ?? previousTabs[0] ?? null
+  const carriedFilter = carryTab
+    ? clone(carryTab.id === store.activeId ? store.filter : carryTab.filter)
+    : null
+  const carriedRuleId = carryTab
+    ? carryTab.id === store.activeId
+      ? store.activeRuleId
+      : carryTab.activeRuleId
+    : ''
+  for (const previous of previousTabs) {
     closeTab(previous.id)
   }
   if (store.tabs.length >= MAX_TABS) {
@@ -1241,7 +1262,7 @@ export async function startDeviceStream(options: DeviceCaptureOptions): Promise<
         error: '',
         startedAt: Date.now()
       }
-      await openTab(info, stream)
+      await openTab(info, stream, carriedFilter, carriedRuleId)
       syncTimers()
       // `adb logcat` replays the existing buffer first, so a non-empty start is normal and
       // means "these lines already happened" — worth saying out loud once.
