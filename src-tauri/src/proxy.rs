@@ -56,6 +56,15 @@ const READ_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// 超大响应体的展示副本目录。落盘的是解码后的文本，只给前端按需查看，不参与转发。
 fn bodies_dir() -> Option<std::path::PathBuf> {
+    #[cfg(test)]
+    // 测试走真实 serve_http，全落盘会写用户数据目录；隔离到 temp，不污染真实目录。
+    {
+        return Some(std::env::temp_dir().join(format!(
+            "loglens-test-bodies-{}",
+            std::process::id()
+        )))
+    }
+    #[cfg(not(test))]
     Some(proxy_log_path()?.parent()?.join("network-bodies"))
 }
 
@@ -102,6 +111,13 @@ pub fn remove_body(id: &str) {
     if let Some(path) = body_path(id) {
         let _ = std::fs::remove_file(path);
     }
+}
+
+/// 落盘目录的展示路径，供代理面板只读展示。
+pub fn body_dir_location() -> String {
+    bodies_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 /// 在系统文件管理器里打开落盘目录，供「接口详情 / 代理面板」的快捷入口调用。
@@ -823,60 +839,57 @@ fn read_response_head<S: Read>(stream: &mut S) -> Result<Vec<u8>, String> {
     }
 }
 
-/// 仅用于展示的响应体副本。超出上限的字节照常转发给设备；内存里只留前 2MB
-/// 供 800ms 全量 poll，超出部分流式写入磁盘副本，`body_id` 交给前端按需读取。
-/// `truncated` 一旦为真就保持为真，UI 据此把内存里的半截 JSON 标成不可格式化。
+/// 响应体展示副本：文本响应**全部**落盘（不论大小），磁盘副本保留完整正文供按需读取；
+/// 内存里只留前 2MB 供 800ms 全量 poll，`truncated` 仅表示内存预览被截断（半截 JSON
+/// 不能格式化），此时前端用「查看完整」从磁盘拿全文。
 ///
 /// 落盘是尽力而为：目录创建/写入失败时退回旧的「只留 2MB」行为，不影响转发。
 #[derive(Default)]
 struct BodyCapture {
     bytes: Vec<u8>,
     truncated: bool,
-    /// 落盘副本的 token；只有确实溢出且写盘成功才有值。
+    /// 落盘副本的 token；文本响应且写盘成功即有值。
     body_id: String,
-    /// 溢出后承接完整字节的文件；None 表示尚未溢出或落盘不可用。
+    /// 承接完整字节的文件；None 表示尚未收到字节或落盘不可用。
     sink: Option<std::fs::File>,
-    /// 仅文本响应开启；二进制响应溢出不落盘，测试用 default() 也不产生真实文件。
+    /// 仅文本响应开启；二进制响应不落盘，测试用 default() 也不产生真实文件。
     spill_allowed: bool,
 }
 
 impl BodyCapture {
     fn append(&mut self, bytes: &[u8]) {
-        if let Some(sink) = &mut self.sink {
-            // 已溢出：完整字节全部写盘，内存副本不再增长。
-            use std::io::Write;
-            let _ = sink.write_all(bytes);
+        if bytes.is_empty() {
             return
         }
+        // 首个字节就建文件：全落盘，不再等溢出。建失败则关闭开关，不再重试。
+        if self.spill_allowed && self.sink.is_none() && !self.start_sink() {
+            self.spill_allowed = false;
+        }
+        if let Some(sink) = &mut self.sink {
+            use std::io::Write;
+            let _ = sink.write_all(bytes);
+        }
+        // 内存预览仍封顶 2MB，避免 800ms 全量 poll 被大响应撑爆。
         let room = MAX_BODY.saturating_sub(self.bytes.len());
         if bytes.len() > room {
             self.bytes.extend_from_slice(&bytes[..room]);
             self.truncated = true;
-            self.start_sink(&bytes[room..]);
         } else {
             self.bytes.extend_from_slice(bytes);
         }
     }
 
-    /// 溢出的这一刻才创建文件，把已经攒下的 2MB + 本次溢出的字节一次性写进去。
-    fn start_sink(&mut self, overflow: &[u8]) {
-        if !self.spill_allowed {
-            return
-        }
-        use std::io::Write;
-        let Some(dir) = bodies_dir() else { return };
+    fn start_sink(&mut self) -> bool {
+        let Some(dir) = bodies_dir() else { return false };
         if std::fs::create_dir_all(&dir).is_err() {
-            return
+            return false
         }
         let id = new_body_id();
-        let Some(path) = body_path(&id) else { return };
-        let Ok(mut file) = std::fs::File::create(&path) else { return };
-        if file.write_all(&self.bytes).and_then(|_| file.write_all(overflow)).is_err() {
-            let _ = std::fs::remove_file(path);
-            return
-        }
+        let Some(path) = body_path(&id) else { return false };
+        let Ok(file) = std::fs::File::create(&path) else { return false };
         self.body_id = id;
         self.sink = Some(file);
+        true
     }
 
     /// 响应收尾时落盘完整文本：把原始字节解码后覆盖回同一个文件，
@@ -3414,7 +3427,21 @@ mod tests {
         assert_eq!(decoded, full, "落盘文本必须与完整响一一字不差");
         assert!(decoded.ends_with(tail), "末尾中文必须完整");
 
-        // 未开启落盘时（二进制响应 / 测试 default）溢出不产生文件。
+        // 小响应也全量落盘：不再等 2MB 溢出，几 KB 的文本同样有完整副本。
+        let mut small = BodyCapture {
+            spill_allowed: true,
+            ..Default::default()
+        };
+        let tiny = r#"{"code":0,"msg":"小响应也要落盘"}"#;
+        small.append(tiny.as_bytes());
+        assert!(!small.truncated, "小响应不应标记内存预览截断");
+        let small_id = small.finish(false, "");
+        assert!(!small_id.is_empty(), "小响应也应生成落盘 token");
+        let small_path = body_file_path(&small_id).unwrap();
+        assert_eq!(std::fs::read_to_string(&small_path).unwrap(), tiny);
+        remove_body(&small_id);
+
+        // 未开启落盘时（二进制响应 / 测试 default）不产生文件。
         let mut plain = BodyCapture::default();
         plain.append(&vec![b'x'; MAX_BODY + 16]);
         assert!(plain.finish(false, "").is_empty());

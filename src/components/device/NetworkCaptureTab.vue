@@ -1631,7 +1631,7 @@ defineExpose({ shutdown, isCapturing: running })
             <span
               v-if="selected.responseTruncated"
               class="net-tag warn"
-              title="响应体超过展示上限，只保存了前 2 MB"
+              title="响应体超过 2 MB，内存里的预览只保留前 2 MB（完整内容已落盘）"
             >已截断</span>
             <button
               v-if="selected.responseBody"
@@ -1643,12 +1643,17 @@ defineExpose({ shutdown, isCapturing: running })
             <button
               v-if="selected.responseBody"
               class="btn btn-sm"
-              :disabled="selected.responseTruncated || !!selected.bodyId && bodyLoading > 0"
-              :title="selected.responseTruncated ? '响应体已截断，半截 JSON 无法格式化；请用「查看完整」' : '在独立面板中格式化查看响应体'"
+              :disabled="selected.responseTruncated"
+              :title="selected.responseTruncated
+                ? (selected.bodyId
+                  ? '内存预览只保留前 2 MB，半截 JSON 无法格式化；请用「查看完整」'
+                  : '内存预览只保留前 2 MB，且这份副本没有落盘；半截 JSON 无法格式化')
+                : '在独立面板中格式化查看响应体'"
               @click="openJsonPanel(selected.responseBody, '响应体')"
             >格式化</button>
+            <!-- 只有内存预览截断时才需要从磁盘补全；未截断时两份内容相同，多一个按钮只会让人犹豫用哪个。 -->
             <button
-              v-if="selected.bodyId"
+              v-if="selected.responseTruncated && selected.bodyId"
               class="btn btn-sm"
               :disabled="bodyLoading > 0"
               :title="`从磁盘分页读取完整响应体（共 ${formatSize(selected.responseSize)}）并格式化`"
@@ -1662,10 +1667,10 @@ defineExpose({ shutdown, isCapturing: running })
           </p>
           <pre v-if="selected.responseBody" class="net-body-pre mono">{{ selected.responseBody }}</pre>
           <p v-if="selected.responseTruncated && selected.bodyId" class="net-truncate-hint">
-            上方仅展示前 2 MB；完整响应体（共 {{ formatSize(selected.responseSize) }}）已存到本地，点「查看完整」分页读取并格式化。转发给设备的内容不受影响。
+            上方仅预览前 2 MB；完整响应体（共 {{ formatSize(selected.responseSize) }}）已全量落盘，点「查看完整」分页读取并格式化。转发给设备的内容不受影响。
           </p>
           <p v-else-if="selected.responseTruncated" class="net-truncate-hint">
-            响应体共 {{ formatSize(selected.responseSize) }}，仅保存了前 2 MB；这份副本没有落盘，半截 JSON 无法格式化。转发给设备的内容不受影响。
+            上方仅预览前 2 MB（共 {{ formatSize(selected.responseSize) }}）；这份副本没有落盘，半截 JSON 无法格式化。转发给设备的内容不受影响。
           </p>
           <p v-if="!selected.responseBody" class="muted">
             {{ selected.method === 'CONNECT' ? 'HTTPS 隧道不解密，只有域名、SNI 与字节数' : '无响应体（或不是文本内容）' }}

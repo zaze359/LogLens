@@ -2190,6 +2190,12 @@ pub fn error_log_location() -> Result<String, String> {
     crate::error_log::location()
 }
 
+/// 超大响应体落盘目录的路径，供代理面板只读展示。
+#[tauri::command]
+pub fn body_dir_location() -> String {
+    crate::proxy::body_dir_location()
+}
+
 /// 在系统文件管理器中打开超大响应体的落盘目录。
 #[tauri::command]
 pub fn open_body_dir() -> Result<(), String> {

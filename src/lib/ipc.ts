@@ -68,6 +68,7 @@ const SILENT_COMMANDS = new Set([
   'list_error_log',
   'clear_error_log',
   'error_log_location',
+  'body_dir_location',
   'export_error_log'
 ])
 
@@ -251,6 +252,7 @@ export const ipc = {
   listErrorLog: () => call<ErrorRecord[]>('list_error_log'),
   clearErrorLog: () => call<void>('clear_error_log'),
   errorLogLocation: () => call<string>('error_log_location'),
+  bodyDirLocation: () => call<string>('body_dir_location'),
   openBodyDir: () => call<void>('open_body_dir'),
   exportErrorLog: (destPath: string) => call<number>('export_error_log', { destPath })
 }

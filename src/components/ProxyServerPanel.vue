@@ -30,6 +30,8 @@ const rows = ref<Row[]>([])
 const busy = ref(false)
 const error = ref('')
 const copied = ref(false)
+/** 超大响应体的落盘目录，只读展示；与打开按钮放同一行。 */
+const bodyDir = ref('')
 
 const live = computed(() => !!status.value?.running)
 const endpoint = computed(() => status.value?.endpoint ?? '')
@@ -122,6 +124,7 @@ function clearRows(): void {
 onMounted(async () => {
   // 面板是"查看"入口：状态store 里已有就先用，没有或过期才问一次后端。
   await refreshProxyServer()
+  bodyDir.value = await ipc.bodyDirLocation()
   ensurePolling()
 })
 
@@ -162,11 +165,6 @@ onBeforeUnmount(() => {
             {{ copied ? '已复制' : '复制' }}
           </button>
           <button
-            class="btn btn-ghost btn-sm"
-            title="在系统文件管理器中打开超大响应体的落盘目录"
-            @click="openBodyDir"
-          >打开目录</button>
-          <button
             class="btn btn-sm"
             :class="live ? 'btn-danger-ghost' : 'btn-primary'"
             :disabled="busy"
@@ -174,6 +172,22 @@ onBeforeUnmount(() => {
           >
             {{ busy ? '处理中…' : live ? '停止代理' : '开启代理' }}
           </button>
+        </div>
+
+        <div class="form-row">
+          <span class="form-label">响应体目录</span>
+          <input
+            class="select mono"
+            style="flex: 1"
+            :value="bodyDir || '路径未知'"
+            readonly
+            title="响应体正文落盘于此，接口详情可按需读取全文"
+          />
+          <button
+            class="btn btn-ghost btn-sm"
+            title="在系统文件管理器中打开该目录"
+            @click="openBodyDir"
+          >打开目录</button>
         </div>
 
         <p v-if="live" class="empty-hint mono">
