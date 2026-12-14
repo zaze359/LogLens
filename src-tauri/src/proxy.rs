@@ -103,6 +103,25 @@ pub fn remove_body(id: &str) {
         let _ = std::fs::remove_file(path);
     }
 }
+
+/// 在系统文件管理器里打开落盘目录，供「接口详情 / 代理面板」的快捷入口调用。
+/// 目录不存在时先创建，避免首次使用（还没溢出落盘过）点了没反应。
+pub fn open_body_dir() -> Result<(), String> {
+    let dir = bodies_dir().ok_or_else(|| "无法确定响应体目录位置".to_string())?;
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("创建响应体目录失败: {e}"))?;
+    #[cfg(target_os = "macos")]
+    let (program, args) = ("open", vec![dir.to_string_lossy().into_owned()]);
+    #[cfg(target_os = "windows")]
+    let (program, args) = ("explorer", vec![dir.to_string_lossy().into_owned()]);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let (program, args) = ("xdg-open", vec![dir.to_string_lossy().into_owned()]);
+    std::process::Command::new(program)
+        .args(&args)
+        .spawn()
+        .map_err(|e| format!("打开响应体目录失败: {e}"))?;
+    Ok(())
+}
 /// A TLS handshake arrives as several round trips; the 500ms relay timeout would cut it.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a decrypted connection may sit idle between two requests before we close it.

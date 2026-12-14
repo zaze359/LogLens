@@ -362,6 +362,15 @@ export function setNotice(text: string, recordFlow = true): void {
   }, 4500)
 }
 
+/** 在系统文件管理器中打开超大响应体的落盘目录。两处快捷入口共用。 */
+export async function openBodyDir(): Promise<void> {
+  try {
+    await ipc.openBodyDir()
+  } catch (e) {
+    setNotice(`打开响应体目录失败: ${errorMessage(e)}`)
+  }
+}
+
 /* ------------------------------------------------- client error log -------- */
 
 /** Only failures newer than this are "unread", so an old record does not badge every launch. */

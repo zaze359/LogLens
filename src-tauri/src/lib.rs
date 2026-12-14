@@ -96,6 +96,7 @@ pub fn run() {
             commands::clear_error_log,
             commands::report_client_error,
             commands::error_log_location,
+            commands::open_body_dir,
             commands::export_error_log,
             commands::list_search_history,
             commands::remember_search,

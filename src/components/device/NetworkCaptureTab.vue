@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog'
-import { openJsonPanel, openProxyPanel, refreshProxyServer, store } from '../../stores/session'
+import { openBodyDir, openJsonPanel, openProxyPanel, refreshProxyServer, store } from '../../stores/session'
 import { toCurl } from '../../lib/curl'
 import { errorMessage, ipc } from '../../lib/ipc'
 import { reportClientFlow } from '../../lib/error-report'
@@ -1654,6 +1654,11 @@ defineExpose({ shutdown, isCapturing: running })
               :title="`从磁盘分页读取完整响应体（共 ${formatSize(selected.responseSize)}）并格式化`"
               @click="openFullResponse"
             >{{ bodyLoading > 0 ? `读取中 ${bodyLoadTotal ? Math.round(bodyLoading / bodyLoadTotal * 100) : 0}%` : '查看完整' }}</button>
+            <button
+              class="btn btn-ghost btn-sm"
+              title="在系统文件管理器中打开超大响应体的落盘目录"
+              @click="openBodyDir"
+            >打开目录</button>
           </p>
           <pre v-if="selected.responseBody" class="net-body-pre mono">{{ selected.responseBody }}</pre>
           <p v-if="selected.responseTruncated && selected.bodyId" class="net-truncate-hint">

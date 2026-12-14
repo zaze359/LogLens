@@ -251,6 +251,7 @@ export const ipc = {
   listErrorLog: () => call<ErrorRecord[]>('list_error_log'),
   clearErrorLog: () => call<void>('clear_error_log'),
   errorLogLocation: () => call<string>('error_log_location'),
+  openBodyDir: () => call<void>('open_body_dir'),
   exportErrorLog: (destPath: string) => call<number>('export_error_log', { destPath })
 }
 

@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import {
   closeProxyPanel,
+  openBodyDir,
   refreshProxyServer,
   startProxyServer,
   stopProxyServer,
@@ -160,6 +161,11 @@ onBeforeUnmount(() => {
           <button class="btn btn-sm" :disabled="!live" @click="copyEndpoint">
             {{ copied ? '已复制' : '复制' }}
           </button>
+          <button
+            class="btn btn-ghost btn-sm"
+            title="在系统文件管理器中打开超大响应体的落盘目录"
+            @click="openBodyDir"
+          >打开目录</button>
           <button
             class="btn btn-sm"
             :class="live ? 'btn-danger-ghost' : 'btn-primary'"

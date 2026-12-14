@@ -2190,6 +2190,12 @@ pub fn error_log_location() -> Result<String, String> {
     crate::error_log::location()
 }
 
+/// 在系统文件管理器中打开超大响应体的落盘目录。
+#[tauri::command]
+pub fn open_body_dir() -> Result<(), String> {
+    crate::proxy::open_body_dir()
+}
+
 /// Called by the webview's global error handlers and by the IPC wrapper. Failures here
 /// are best-effort: a broken diagnostics channel must never mask the original error.
 #[tauri::command]
