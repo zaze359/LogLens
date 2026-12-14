@@ -66,6 +66,11 @@ let urlTimer: ReturnType<typeof setTimeout> | null = null
 /** 正文复制按钮的短暂反馈：'request' | 'response' | ''。 */
 const bodyCopied = ref('')
 let bodyTimer: ReturnType<typeof setTimeout> | null = null
+/** 完整响应体按需读取：0 表示未在读取，其余为已读字符数。 */
+const bodyLoading = ref(0)
+const bodyLoadTotal = ref(0)
+/** 换选中行时作废旧读取，避免上一行的分页结果拼进新行。 */
+let bodyReadSeq = 0
 
 const proxyInput = ref('')
 const proxyState = ref<ProxyState | null>(null)
@@ -1028,6 +1033,50 @@ async function copyBody(which: 'request' | 'response'): Promise<void> {
   }
 }
 
+/** 一页的字符数。1MB 一页：IPC 负载可控，全量读取也就几轮。 */
+const BODY_PAGE = 1024 * 1024
+
+// 换选中行时作废旧的分页读取并复位进度，避免上一行的「读取中」挂在新行上。
+watch(selected, () => {
+  bodyReadSeq++
+  bodyLoading.value = 0
+  bodyLoadTotal.value = 0
+})
+
+/**
+ * 按需读取超大响应体的完整落盘副本，拼好后交给 JSON 查看器。
+ * 逐页读取而不是一次拉全量：单次 IPC 塞几十 MB 会卡住 WebView。
+ */
+async function openFullResponse(): Promise<void> {
+  const row = selected.value
+  if (!row?.bodyId || bodyLoading.value) return
+  const seq = ++bodyReadSeq
+  const bodyId = row.bodyId
+  bodyLoading.value = 1
+  bodyLoadTotal.value = 0
+  const parts: string[] = []
+  try {
+    let offset = 0
+    while (true) {
+      const chunk = await ipc.readNetworkBody(bodyId, offset, BODY_PAGE)
+      if (seq !== bodyReadSeq) return // 用户换了行，丢弃旧结果
+      parts.push(chunk.text)
+      bodyLoading.value = chunk.nextOffset
+      bodyLoadTotal.value = chunk.total
+      if (chunk.done) break
+      offset = chunk.nextOffset
+    }
+    openJsonPanel(parts.join(''), '完整响应体')
+  } catch (e) {
+    if (seq === bodyReadSeq) error.value = `读取完整响应体失败: ${errorMessage(e)}`
+  } finally {
+    if (seq === bodyReadSeq) {
+      bodyLoading.value = 0
+      bodyLoadTotal.value = 0
+    }
+  }
+}
+
 /**
  * Called by the device dialog before it closes: stop both channels and give the device its
  * proxy back. Kept separate from `onBeforeUnmount` so the dialog can await it and show the
@@ -1594,14 +1643,24 @@ defineExpose({ shutdown, isCapturing: running })
             <button
               v-if="selected.responseBody"
               class="btn btn-sm"
-              :disabled="selected.responseTruncated"
-              :title="selected.responseTruncated ? '响应体已截断，半截 JSON 无法格式化' : '在独立面板中格式化查看响应体'"
+              :disabled="selected.responseTruncated || !!selected.bodyId && bodyLoading > 0"
+              :title="selected.responseTruncated ? '响应体已截断，半截 JSON 无法格式化；请用「查看完整」' : '在独立面板中格式化查看响应体'"
               @click="openJsonPanel(selected.responseBody, '响应体')"
             >格式化</button>
+            <button
+              v-if="selected.bodyId"
+              class="btn btn-sm"
+              :disabled="bodyLoading > 0"
+              :title="`从磁盘分页读取完整响应体（共 ${formatSize(selected.responseSize)}）并格式化`"
+              @click="openFullResponse"
+            >{{ bodyLoading > 0 ? `读取中 ${bodyLoadTotal ? Math.round(bodyLoading / bodyLoadTotal * 100) : 0}%` : '查看完整' }}</button>
           </p>
           <pre v-if="selected.responseBody" class="net-body-pre mono">{{ selected.responseBody }}</pre>
-          <p v-if="selected.responseTruncated" class="net-truncate-hint">
-            响应体共 {{ formatSize(selected.responseSize) }}，仅保存前 2 MB 用于展示；截断的 JSON 无法格式化。转发给设备的内容不受影响。
+          <p v-if="selected.responseTruncated && selected.bodyId" class="net-truncate-hint">
+            上方仅展示前 2 MB；完整响应体（共 {{ formatSize(selected.responseSize) }}）已存到本地，点「查看完整」分页读取并格式化。转发给设备的内容不受影响。
+          </p>
+          <p v-else-if="selected.responseTruncated" class="net-truncate-hint">
+            响应体共 {{ formatSize(selected.responseSize) }}，仅保存了前 2 MB；这份副本没有落盘，半截 JSON 无法格式化。转发给设备的内容不受影响。
           </p>
           <p v-if="!selected.responseBody" class="muted">
             {{ selected.method === 'CONNECT' ? 'HTTPS 隧道不解密，只有域名、SNI 与字节数' : '无响应体（或不是文本内容）' }}

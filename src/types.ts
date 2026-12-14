@@ -396,6 +396,8 @@ export interface NetworkRequest {
   responseBody: string
   /** 展示用正文被上限截短；半截 JSON 不能格式化 */
   responseTruncated: boolean
+  /** 超限时完整响应体的落盘副本 token；非空可用 readNetworkBody 分段取全文 */
+  bodyId: string
   error: string
   /** har | jsonl | cdp */
   source: string
@@ -411,6 +413,14 @@ export interface NetworkCaptureStatus {
   events: number
   target: string
   error: string
+}
+
+/** 超大响应体的一页全文，按字符切片，中文不会被从中间截断 */
+export interface BodyChunk {
+  text: string
+  total: number
+  nextOffset: number
+  done: boolean
 }
 
 export interface PackageProbe {

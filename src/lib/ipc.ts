@@ -3,6 +3,7 @@ import { listen } from '@tauri-apps/api/event'
 import { reportClientError } from './error-report'
 import type {
   ActivityDump,
+  BodyChunk,
   AdbDevice,
   AdbExecOutput,
   AdbStatus,
@@ -227,6 +228,8 @@ export const ipc = {
     call<NetworkPollResult>('poll_network_capture', { id }),
   queryNetworkRequests: (id: string) =>
     call<NetworkRequest[]>('query_network_requests', { id }),
+  readNetworkBody: (bodyId: string, offset: number, limit: number) =>
+    call<BodyChunk>('read_network_body', { bodyId, offset, limit }),
   clearNetworkCapture: (id: string) => call<void>('clear_network_capture', { id }),
   stopNetworkCapture: (id: string) => call<void>('stop_network_capture', { id }),
   closeNetworkCapture: (id: string) => call<void>('close_network_capture', { id }),

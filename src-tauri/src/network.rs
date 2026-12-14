@@ -55,6 +55,9 @@ pub struct NetworkRequest {
     /// 仅展示用的正文被上限截短时为 true；转发给设备的字节始终完整。
     /// 半截 JSON 不是合法 JSON，UI 要明确说明，不能让用户对着格式化按钮猜。
     pub response_truncated: bool,
+    /// 超限时完整响应体的落盘副本 token。非空即可用 `read_network_body` 分段读取全文；
+    /// 为空表示响应未超 2MB（response_body 已完整）或二进制响应不落盘。
+    pub body_id: String,
     /// Transport-level failure (DNS, TLS, connection reset). Empty on success.
     pub error: String,
     /// `har` | `jsonl` | `cdp` | `mitm`
@@ -240,6 +243,7 @@ fn request_from_har_entry(entry: &Value, index: u32) -> NetworkRequest {
         request_body: post.map(har_text).unwrap_or_default(),
         response_body: content.map(har_text).unwrap_or_default(),
         response_truncated: false,
+        body_id: String::new(),
         error: str_field(entry, "_error"),
         source: "har".to_string(),
         device: String::new(),

@@ -53,6 +53,56 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// 2 MB 覆盖绝大多数排查场景，同时限制每条请求常驻 WebView 的内存。
 const MAX_BODY: usize = 2 * 1024 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// 超大响应体的展示副本目录。落盘的是解码后的文本，只给前端按需查看，不参与转发。
+fn bodies_dir() -> Option<std::path::PathBuf> {
+    Some(proxy_log_path()?.parent()?.join("network-bodies"))
+}
+
+/// `id` 是本地生成的纯 ASCII token，绝不接受前端传入的路径片段。
+fn body_path(id: &str) -> Option<std::path::PathBuf> {
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return None;
+    }
+    Some(bodies_dir()?.join(format!("{id}.txt")))
+}
+
+static BODY_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn new_body_id() -> String {
+    let seq = BODY_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{}-{}", now_millis() as i64, std::process::id(), seq)
+}
+
+/// 启动兜底：会话没走正常 close 就退出时留下的落盘副本，超过一天即为孤儿。
+pub fn cleanup_stale_bodies() {
+    let Some(dir) = bodies_dir() else { return };
+    let cutoff = now_millis() as i64 - 24 * 60 * 60 * 1000;
+    let Ok(entries) = std::fs::read_dir(&dir) else { return };
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else { continue };
+        let Ok(modified) = meta.modified() else { continue };
+        let age = modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        if age < cutoff {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// 供命令层读取指定落盘副本；`id` 非法时返回空路径，命令层据此报错。
+pub fn body_file_path(id: &str) -> Option<std::path::PathBuf> {
+    body_path(id)
+}
+
+/// 供命令层删除指定落盘副本；`id` 非法时静默忽略，不让清理失败冒泡成用户错误。
+pub fn remove_body(id: &str) {
+    if let Some(path) = body_path(id) {
+        let _ = std::fs::remove_file(path);
+    }
+}
 /// A TLS handshake arrives as several round trips; the 500ms relay timeout would cut it.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a decrypted connection may sit idle between two requests before we close it.
@@ -510,7 +560,8 @@ fn dechunk(body: &[u8]) -> Vec<u8> {
 /// Drain a decoder. A truncated capture makes the final block fail with `UnexpectedEof`,
 /// but the plaintext decoded so far is still useful — partial output beats discarding all.
 /// The bool reports that the plaintext exceeded the cap or the decoder ran out of input.
-fn inflate<R: Read>(mut decoder: R) -> (Vec<u8>, bool) {
+fn inflate<R: Read>(decoder: R, cap: usize) -> (Vec<u8>, bool) {
+    let mut decoder = decoder;
     let mut out = Vec::new();
     let mut buf = [0u8; 8 * 1024];
     loop {
@@ -518,8 +569,8 @@ fn inflate<R: Read>(mut decoder: R) -> (Vec<u8>, bool) {
             Ok(0) => return (out, false),
             Ok(n) => {
                 out.extend_from_slice(&buf[..n]);
-                if out.len() > MAX_BODY {
-                    out.truncate(MAX_BODY);
+                if out.len() > cap {
+                    out.truncate(cap);
                     return (out, true);
                 }
             }
@@ -529,10 +580,9 @@ fn inflate<R: Read>(mut decoder: R) -> (Vec<u8>, bool) {
     }
 }
 
-fn cap(data: Vec<u8>) -> (Vec<u8>, bool) {
-    if data.len() > MAX_BODY {
-        let mut data = data;
-        data.truncate(MAX_BODY);
+fn cap_to(mut data: Vec<u8>, cap: usize) -> (Vec<u8>, bool) {
+    if data.len() > cap {
+        data.truncate(cap);
         (data, true)
     } else {
         (data, false)
@@ -550,27 +600,36 @@ fn cap(data: Vec<u8>) -> (Vec<u8>, bool) {
 /// The bool tells the UI that the text is incomplete: a half JSON cannot be formatted, and
 /// silently showing it as if complete is worse than saying so explicitly.
 fn decode_body_capped(raw: &[u8], chunked: bool, content_encoding: &str) -> (Vec<u8>, bool) {
+    decode_body_capped_inner(raw, chunked, content_encoding, MAX_BODY)
+}
+
+fn decode_body_capped_inner(
+    raw: &[u8],
+    chunked: bool,
+    content_encoding: &str,
+    cap: usize,
+) -> (Vec<u8>, bool) {
     let framed = if chunked { dechunk(raw) } else { raw.to_vec() };
     match content_encoding.trim().to_ascii_lowercase().as_str() {
         "gzip" | "x-gzip" => {
-            let (out, truncated) = inflate(GzDecoder::new(&framed[..]));
-            if out.is_empty() { cap(framed) } else { (out, truncated) }
+            let (out, truncated) = inflate(GzDecoder::new(&framed[..]), cap);
+            if out.is_empty() { cap_to(framed, cap) } else { (out, truncated) }
         }
         // `deflate` is ambiguous in the wild: zlib-wrapped or raw. Try both.
         "deflate" => {
-            let (zlib, zlib_truncated) = inflate(ZlibDecoder::new(&framed[..]));
+            let (zlib, zlib_truncated) = inflate(ZlibDecoder::new(&framed[..]), cap);
             if !zlib.is_empty() {
                 (zlib, zlib_truncated)
             } else {
-                let (raw_deflate, raw_truncated) = inflate(DeflateDecoder::new(&framed[..]));
-                if raw_deflate.is_empty() { cap(framed) } else { (raw_deflate, raw_truncated) }
+                let (raw_deflate, raw_truncated) = inflate(DeflateDecoder::new(&framed[..]), cap);
+                if raw_deflate.is_empty() { cap_to(framed, cap) } else { (raw_deflate, raw_truncated) }
             }
         }
         "br" => {
-            let (out, truncated) = inflate(brotli::Decompressor::new(&framed[..], 4096));
-            if out.is_empty() { cap(framed) } else { (out, truncated) }
+            let (out, truncated) = inflate(brotli::Decompressor::new(&framed[..], 4096), cap);
+            if out.is_empty() { cap_to(framed, cap) } else { (out, truncated) }
         }
-        _ => cap(framed),
+        _ => cap_to(framed, cap),
     }
 }
 
@@ -745,26 +804,85 @@ fn read_response_head<S: Read>(stream: &mut S) -> Result<Vec<u8>, String> {
     }
 }
 
-/// 仅用于展示的响应体副本。超出上限的字节照常转发给设备，只是不再留存；
-/// `truncated` 一旦为真就保持为真，UI 据此把半截 JSON 标成不可格式化。
+/// 仅用于展示的响应体副本。超出上限的字节照常转发给设备；内存里只留前 2MB
+/// 供 800ms 全量 poll，超出部分流式写入磁盘副本，`body_id` 交给前端按需读取。
+/// `truncated` 一旦为真就保持为真，UI 据此把内存里的半截 JSON 标成不可格式化。
+///
+/// 落盘是尽力而为：目录创建/写入失败时退回旧的「只留 2MB」行为，不影响转发。
 #[derive(Default)]
 struct BodyCapture {
     bytes: Vec<u8>,
     truncated: bool,
+    /// 落盘副本的 token；只有确实溢出且写盘成功才有值。
+    body_id: String,
+    /// 溢出后承接完整字节的文件；None 表示尚未溢出或落盘不可用。
+    sink: Option<std::fs::File>,
+    /// 仅文本响应开启；二进制响应溢出不落盘，测试用 default() 也不产生真实文件。
+    spill_allowed: bool,
 }
 
 impl BodyCapture {
     fn append(&mut self, bytes: &[u8]) {
-        if self.truncated {
+        if let Some(sink) = &mut self.sink {
+            // 已溢出：完整字节全部写盘，内存副本不再增长。
+            use std::io::Write;
+            let _ = sink.write_all(bytes);
             return
         }
         let room = MAX_BODY.saturating_sub(self.bytes.len());
         if bytes.len() > room {
             self.bytes.extend_from_slice(&bytes[..room]);
             self.truncated = true;
+            self.start_sink(&bytes[room..]);
         } else {
             self.bytes.extend_from_slice(bytes);
         }
+    }
+
+    /// 溢出的这一刻才创建文件，把已经攒下的 2MB + 本次溢出的字节一次性写进去。
+    fn start_sink(&mut self, overflow: &[u8]) {
+        if !self.spill_allowed {
+            return
+        }
+        use std::io::Write;
+        let Some(dir) = bodies_dir() else { return };
+        if std::fs::create_dir_all(&dir).is_err() {
+            return
+        }
+        let id = new_body_id();
+        let Some(path) = body_path(&id) else { return };
+        let Ok(mut file) = std::fs::File::create(&path) else { return };
+        if file.write_all(&self.bytes).and_then(|_| file.write_all(overflow)).is_err() {
+            let _ = std::fs::remove_file(path);
+            return
+        }
+        self.body_id = id;
+        self.sink = Some(file);
+    }
+
+    /// 响应收尾时落盘完整文本：把原始字节解码后覆盖回同一个文件，
+    /// 让前端读到的直接是可展示文本，不必在读取命令里再解一层压缩。
+    fn finish(mut self, chunked: bool, encoding: &str) -> String {
+        use std::io::Write;
+        let Some(mut sink) = self.sink.take() else {
+            return String::new()
+        };
+        let _ = sink.flush();
+        drop(sink); // Windows 上必须关闭句柄才能覆盖读回
+        let Some(path) = body_path(&self.body_id) else {
+            return String::new()
+        };
+        let Ok(raw) = std::fs::read(&path) else {
+            let _ = std::fs::remove_file(&path);
+            return String::new()
+        };
+        // 完整解码不再设上限：落盘文件本身就是给「看全文」用的。
+        let (decoded, _) = decode_body_capped_inner(&raw, chunked, encoding, usize::MAX);
+        if std::fs::write(&path, &decoded).is_err() {
+            let _ = std::fs::remove_file(&path);
+            return String::new()
+        }
+        std::mem::take(&mut self.body_id)
     }
 }
 
@@ -1116,7 +1234,10 @@ where
         &format!("{request_line}: 已回写响应头 {} 字节", out.len()),
     );
 
-    let mut captured = BodyCapture::default();
+    let mut captured = BodyCapture {
+        spill_allowed: is_textual(&mime),
+        ..Default::default()
+    };
     let mut total = 0u64;
     if !no_body {
         // The head is already on the wire, so a body failure cannot become a 502 — it is
@@ -1203,6 +1324,8 @@ where
         request.request_body = String::from_utf8_lossy(&request_body).into_owned();
         request.response_body = String::from_utf8_lossy(&response_body).into_owned();
         request.response_truncated = captured.truncated || decode_truncated;
+        // 落盘副本落定：完整原始字节解码成可读文本写回磁盘，前端凭 body_id 按需读取。
+        request.body_id = captured.finish(chunked_response, &response_encoding);
     }
     request.duration_ms = ((now_millis() - started).max(0.0) * 1000.0) as u32;
     redact(&mut request);
@@ -3245,6 +3368,37 @@ mod tests {
         let (out, truncated) = decode_body_capped(br#"{"code":0}"#, false, "");
         assert!(!truncated);
         assert_eq!(out, br#"{"code":0}"#);
+    }
+
+    #[test]
+    fn overflowing_text_is_spilled_to_disk_and_decoded_in_full() {
+        // 溢出时开启落盘：内存仍只留 2MB，但磁盘副本持有完整字节，
+        // finish 后文件里是可读文本（含中文），长度等于原始完整响应。
+        let mut capture = BodyCapture {
+            spill_allowed: true,
+            ..Default::default()
+        };
+        let tail = "尾部完整内容——中文不能被截断";
+        let full = format!("{}{}", "a".repeat(MAX_BODY + 64), tail);
+        for chunk in full.as_bytes().chunks(9 * 1024) {
+            capture.append(chunk);
+        }
+        assert!(capture.truncated);
+        assert_eq!(capture.bytes.len(), MAX_BODY, "内存副本仍封顶 2MB");
+
+        let id = capture.finish(false, "");
+        assert!(!id.is_empty(), "溢出文本应生成落盘 token");
+        let path = body_file_path(&id).expect("合法 token 应有路径");
+        let decoded = std::fs::read_to_string(&path).unwrap();
+        remove_body(&id);
+        assert!(!path.exists(), "remove_body 应删掉副本");
+        assert_eq!(decoded, full, "落盘文本必须与完整响一一字不差");
+        assert!(decoded.ends_with(tail), "末尾中文必须完整");
+
+        // 未开启落盘时（二进制响应 / 测试 default）溢出不产生文件。
+        let mut plain = BodyCapture::default();
+        plain.append(&vec![b'x'; MAX_BODY + 16]);
+        assert!(plain.finish(false, "").is_empty());
     }
 
     #[test]

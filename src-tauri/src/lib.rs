@@ -78,6 +78,7 @@ pub fn run() {
             commands::start_proxy_capture,
             commands::poll_network_capture,
             commands::query_network_requests,
+            commands::read_network_body,
             commands::clear_network_capture,
             commands::stop_network_capture,
             commands::close_network_capture,
@@ -107,6 +108,8 @@ pub fn run() {
             // Install the panic hook + load previous records before anything else can fail.
             error_log::init(app.handle());
             error_log::record_flow("app.start", "应用启动", "");
+            // 清理上次异常退出遗留的超大响应体副本（超过一天视为孤儿）。
+            proxy::cleanup_stale_bodies();
             let healed = netcapture::heal_stale_proxies();
             if !healed.is_empty() {
                 error_log::flow_echo("proxy.heal", "启动自愈", &healed);

@@ -346,6 +346,20 @@ pub struct NetworkPollResult {
     pub added: u32,
 }
 
+/// One page of an oversized response body, read on demand from its on-disk copy.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BodyChunk {
+    /// UTF-8 text for the requested character range.
+    pub text: String,
+    /// Total character count of the full body, so the UI can show progress.
+    pub total: usize,
+    /// Character offset for the next page.
+    pub next_offset: usize,
+    /// True when `next_offset` reached `total`.
+    pub done: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ProxyState {

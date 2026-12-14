@@ -8,9 +8,9 @@ use crate::config_store::{self, RulesView};
 use crate::livecontrol::{LiveInputAction, LiveMirror, LiveMirrorStatus};
 use crate::logcat::{self, LogcatParser, ParseOutcome};
 use crate::model::{
-    CdpCaptureOptions, DeviceCaptureOptions, FileInfo, FilterSpec, LogEntry, NetworkPollResult,
-    NetworkSessionInfo, OpenProgress, ProxyCaptureOptions, ProxyState, QueryResult, Rule,
-    RuleCategory, SearchHistoryEntry, SearchHits, StreamStatus, TimeTimeline,
+    BodyChunk, CdpCaptureOptions, DeviceCaptureOptions, FileInfo, FilterSpec, LogEntry,
+    NetworkPollResult, NetworkSessionInfo, OpenProgress, ProxyCaptureOptions, ProxyState,
+    QueryResult, Rule, RuleCategory, SearchHistoryEntry, SearchHits, StreamStatus, TimeTimeline,
 };
 use crate::rules::CompiledFilter;
 use crate::screenrecord::{ScreenRecordResult, ScreenRecordStatus, ScreenRecording};
@@ -19,7 +19,7 @@ use crate::stream::DeviceStream;
 use crate::{
     netcapture::{self, AnyCapture, NetworkCapture, ProxyGuard},
     netprobe, network,
-    proxy::{proxy_status, ProxyCapture},
+    proxy::{body_file_path, proxy_status, remove_body, ProxyCapture},
 };
 use std::collections::HashMap;
 use std::fs;
@@ -1709,6 +1709,41 @@ pub fn query_network_requests(
         .unwrap_or_default())
 }
 
+/// 按字符区间读取超大响应体的落盘副本。按字符而非字节切片，避免把 UTF-8 多字节
+/// 汉字从中间截断；请求 1MB 一页，前端逐页拼接后再交给 JSON 查看器。
+/// `body_id` 来自 request 自身，不是前端拼的路径——命令层只认本地生成的 token。
+#[tauri::command]
+pub fn read_network_body(body_id: String, offset: usize, limit: usize) -> Result<BodyChunk, String> {
+    if body_id.is_empty() {
+        return Err("该响应体没有落盘副本".to_string());
+    }
+    let path = body_file_path(&body_id)
+        .ok_or_else(|| format!("无效的响应体编号: {body_id}"))?;
+    let text = fs::read_to_string(&path)
+        .map_err(|e| format!("读取完整响应体失败: {e}"))?;
+    let total = text.chars().count();
+    let from = offset.min(total);
+    let take = limit.clamp(1, 1024 * 1024);
+    let page: String = text.chars().skip(from).take(take).collect();
+    let next = from + page.chars().count();
+    Ok(BodyChunk {
+        text: page,
+        total,
+        next_offset: next,
+        done: next >= total,
+    })
+}
+
+/// 删除一个会话所有响应体的落盘副本。文件 IO 失败一律静默：副本只是展示缓存，
+/// 删不掉最多留下孤儿文件，启动兜底会再清一次，不该让「清空/关闭」弹错误框。
+fn drop_session_bodies(session: &NetworkSession) {
+    for request in &session.requests {
+        if !request.body_id.is_empty() {
+            remove_body(&request.body_id);
+        }
+    }
+}
+
 #[tauri::command]
 pub fn clear_network_capture(id: String, state: State<'_, AppState>) -> Result<(), String> {
     // Two halves must go: rows already handed to earlier polls (the session) and rows the
@@ -1725,6 +1760,7 @@ pub fn clear_network_capture(id: String, state: State<'_, AppState>) -> Result<(
                 "清空抓包请求",
                 &format!("id={id} rows={} source={}", session.requests.len(), session.source),
             );
+            drop_session_bodies(session);
             session.requests.clear();
         }
     }
@@ -1775,7 +1811,9 @@ pub fn close_network_capture(id: String, state: State<'_, AppState>) -> Result<(
         }
     }
     if let Ok(mut sessions) = state.network_sessions.lock() {
-        sessions.remove(&id);
+        if let Some(session) = sessions.remove(&id) {
+            drop_session_bodies(&session);
+        }
     }
     match stop_error {
         Some(e) => Err(e),
