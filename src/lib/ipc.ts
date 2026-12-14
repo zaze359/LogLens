@@ -254,6 +254,7 @@ export const ipc = {
   errorLogLocation: () => call<string>('error_log_location'),
   bodyDirLocation: () => call<string>('body_dir_location'),
   openBodyDir: () => call<void>('open_body_dir'),
+  revealBodyFile: (bodyId: string) => call<void>('reveal_body_file', { bodyId }),
   exportErrorLog: (destPath: string) => call<number>('export_error_log', { destPath })
 }
 

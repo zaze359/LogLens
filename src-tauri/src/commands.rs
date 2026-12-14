@@ -2202,6 +2202,12 @@ pub fn open_body_dir() -> Result<(), String> {
     crate::proxy::open_body_dir()
 }
 
+/// 在系统文件管理器中定位并选中指定请求的响应体文件。
+#[tauri::command]
+pub fn reveal_body_file(body_id: String) -> Result<(), String> {
+    crate::proxy::reveal_body_file(&body_id)
+}
+
 /// Called by the webview's global error handlers and by the IPC wrapper. Failures here
 /// are best-effort: a broken diagnostics channel must never mask the original error.
 #[tauri::command]

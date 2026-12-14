@@ -98,6 +98,7 @@ pub fn run() {
             commands::error_log_location,
             commands::body_dir_location,
             commands::open_body_dir,
+            commands::reveal_body_file,
             commands::export_error_log,
             commands::list_search_history,
             commands::remember_search,

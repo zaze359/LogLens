@@ -106,6 +106,32 @@ pub fn body_file_path(id: &str) -> Option<std::path::PathBuf> {
     body_path(id)
 }
 
+/// 在系统文件管理器里定位并选中指定响应体文件，而不是只打开目录——
+/// 文件名是匿名 token，用户在一堆文件里根本对不上是哪条请求。
+pub fn reveal_body_file(id: &str) -> Result<(), String> {
+    let path = body_path(id).ok_or_else(|| format!("无效的响应体编号: {id}"))?;
+    if !path.is_file() {
+        return Err(format!("响应体文件不存在: {}", path.display()))
+    }
+    let target = path.to_string_lossy().into_owned();
+    #[cfg(target_os = "macos")]
+    let (program, args) = ("open", vec!["-R".to_string(), target]);
+    #[cfg(target_os = "windows")]
+    let (program, args) = ("explorer", vec![format!("/select,{}", target)]);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let (program, args) = {
+        // Linux 没有统一的 reveal 参数：退而求其次打开所在目录。
+        let dir = path.parent().map(|p| p.to_string_lossy().into_owned())
+            .ok_or_else(|| "无法确定响应体目录".to_string())?;
+        ("xdg-open", vec![dir])
+    };
+    std::process::Command::new(program)
+        .args(&args)
+        .spawn()
+        .map_err(|e| format!("定位响应体文件失败: {e}"))?;
+    Ok(())
+}
+
 /// 供命令层删除指定落盘副本；`id` 非法时静默忽略，不让清理失败冒泡成用户错误。
 pub fn remove_body(id: &str) {
     if let Some(path) = body_path(id) {

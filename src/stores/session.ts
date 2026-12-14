@@ -371,6 +371,16 @@ export async function openBodyDir(): Promise<void> {
   }
 }
 
+/** 在系统文件管理器中定位并选中指定请求的响应体文件。 */
+export async function revealBodyFile(bodyId: string): Promise<void> {
+  if (!bodyId) return
+  try {
+    await ipc.revealBodyFile(bodyId)
+  } catch (e) {
+    setNotice(`定位响应体文件失败: ${errorMessage(e)}`)
+  }
+}
+
 /* ------------------------------------------------- client error log -------- */
 
 /** Only failures newer than this are "unread", so an old record does not badge every launch. */
