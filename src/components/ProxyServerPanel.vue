@@ -12,14 +12,14 @@ import { errorMessage, ipc } from '../lib/ipc'
 import type { NetworkRequest } from '../types'
 
 /**
- * 独立代理：本机开一个普通 HTTP 代理，不绑定任何设备、不碰 adb。
+ * 网络代理：本机开一个普通 HTTP 代理，不绑定任何设备、不碰 adb。
  *
  * 与设备里的「开始原生接口采集」分工：那边是把「开代理 + 给这台设备设代理」打包成一步
  * 自动化；这里只负责开代理，任何客户端（另一台手机、模拟器、已手动配好代理的 App）
  * 只要把代理指向这里显示的地址，请求就会出现在下面，按来源 IP 分组。
  */
 /**
- * 状态不放在组件里：顶栏要常驻显示，面板关掉后也要继续跟踪，所以唯一事实来源是
+ * 状态不放在组件里：侧栏要常驻显示，面板关掉后也要继续跟踪，所以唯一事实来源是
  * `store.proxyServer`，这里只读它。
  */
 const status = computed(() => store.proxyServer)
@@ -138,7 +138,7 @@ onBeforeUnmount(() => {
   <div class="modal-mask">
     <div class="modal proxy-modal">
       <div class="modal-head">
-        <span>独立代理</span>
+        <span>网络代理</span>
         <span class="badge" :class="{ 'proxy-on': live }">{{ live ? '运行中' : '未开启' }}</span>
         <div class="spacer" />
         <button class="btn btn-ghost btn-sm" title="关闭面板（不停止代理）" @click="closeProxyPanel">

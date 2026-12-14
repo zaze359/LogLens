@@ -2,7 +2,7 @@
 import { computed } from 'vue'
 import { openDevicePicker, openProxyPanel, pickAndLoadFile, store } from '../stores/session'
 
-/** 引导页也显示独立代理状态：不打开日志、不选设备就能看到它在跑、在哪个地址。 */
+/** 引导页也显示网络代理状态：不打开日志、不选设备就能看到它在跑、在哪个地址。 */
 const proxyLive = computed(() => !!store.proxyServer?.running)
 const importBusy = computed(() => !!store.importTask)
 </script>
@@ -58,12 +58,12 @@ const importBusy = computed(() => !!store.importTask)
       <div class="welcome-proxy" :class="{ live: proxyLive }">
         <template v-if="proxyLive">
           <span class="live-dot" />
-          <span>独立代理运行中 · <b class="mono">{{ store.proxyServer?.endpoint }}</b> ·
+          <span>网络代理运行中 · <b class="mono">{{ store.proxyServer?.endpoint }}</b> ·
             已接入 {{ store.proxyServer?.sources ?? 0 }} 个来源</span>
           <button class="btn btn-ghost btn-sm" @click="openProxyPanel">查看请求</button>
         </template>
         <template v-else>
-          <span class="muted">独立代理未开启：任何把代理指向本机的设备都能被抓包</span>
+          <span class="muted">网络代理未开启：任何把代理指向本机的设备都能被抓包</span>
           <button class="btn btn-sm" @click="openProxyPanel">开启代理</button>
         </template>
       </div>

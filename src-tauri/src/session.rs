@@ -393,7 +393,7 @@ fn compute_time_axis(entries: &[LogEntry]) -> Option<TimeAxis> {
 /// because the columns are disjoint (method/status/duration vs tag/level/pid).
 pub struct NetworkSession {
     pub requests: Vec<NetworkRequest>,
-    /// 原生采集识别到的设备 IP；空表示没读到（流量会落到独立代理页）。
+    /// 原生采集识别到的设备 IP；空表示没读到（流量会落到网络代理页）。
     pub device_ip: String,
     pub label: String,
     pub source: String,

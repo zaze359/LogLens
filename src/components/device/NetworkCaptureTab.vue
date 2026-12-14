@@ -144,7 +144,7 @@ const targets = computed(() =>
     .join(' · ')
 )
 /**
- * 已绑定但没有识别出 IP 的原生采集：它的请求会归入未绑定来源（独立代理页），
+ * 已绑定但没有识别出 IP 的原生采集：它的请求会归入未绑定来源（网络代理页），
  * 本页收不到。不提示的话，用户会以为抓包没生效。
  */
 const proxyWithoutIp = computed(() =>
@@ -204,7 +204,7 @@ const proxyStartHint = computed(() => {
   if (!props.serial) return '先选择设备'
   if (!props.connected) return '设备已断开，重连后才能开始新的采集'
   // 代理是独立功能：没开启时引导用户先去开，而不是替用户偷偷拉起一个监听。
-  if (!proxyLive.value) return '请先在顶栏点「代理」并开启代理，再开始原生接口采集'
+  if (!proxyLive.value) return '请先在左侧「网络代理」里开启代理，再开始原生接口采集'
   if (proxyState.value?.active) return '设备上已有手动代理，先在下方还原再开始'
   return ''
 })
@@ -1423,14 +1423,14 @@ defineExpose({ shutdown, isCapturing: running })
         <p v-if="h5NoPage" class="empty-hint warn">
           调试通道已就绪，但当前没有打开的 H5 页面。请在 App 里进入一个 WebView 页面，请求会自动出现在这里。
         </p>
-        <!-- 全应用只有一个代理，这台设备只是它上面的一条路由：说清楚端点是与独立代理共用的，
+        <!-- 全应用只有一个代理，这台设备只是它上面的一条路由：说清楚端点是与网络代理共用的，
              避免再出现「代理是 18999、采集端点是 52523」这种看起来像两个代理的困惑 -->
         <p v-if="targets" class="empty-hint mono">
-          采集端点：{{ targets }}（与「代理」面板共用同一个监听）
+          采集端点：{{ targets }}（与左侧「网络代理」面板共用同一个监听）
         </p>
-        <!-- 设备 IP 读不到时它的流量会落到独立代理页；不提示的话，用户会以为抓包没生效 -->
+        <!-- 设备 IP 读不到时它的流量会落到网络代理页；不提示的话，用户会以为抓包没生效 -->
         <p v-if="proxyWithoutIp.length > 0" class="empty-hint warn">
-          未识别设备 IP（{{ proxyWithoutIp.join('、') }}）：请求会显示在顶栏「代理」面板里，
+          未识别设备 IP（{{ proxyWithoutIp.join('、') }}）：请求会显示在左侧「网络代理」面板里，
           不出现在本页。重新连接设备或重开采集可重新读取。
         </p>
         <p v-for="c in captures" :key="c.id" class="empty-hint mono">

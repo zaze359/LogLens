@@ -77,7 +77,7 @@ async function start(): Promise<void> {
     <p v-if="liveTab" class="live-note">
       <span class="live-dot" />
       <span>
-        正在这台设备的「设备日志」工具里实时抓取。要停止就点顶栏的「停止实时抓取」，停完再回到这里
+        正在这台设备的「设备日志」工具里实时抓取。要停止就点上方采集条的「停止抓取」，停完再回到这里
         可以改缓冲区重新开始。
       </span>
     </p>

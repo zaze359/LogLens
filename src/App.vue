@@ -182,7 +182,7 @@ onBeforeUnmount(() => {
 
       <JsonFormatPanel v-if="store.jsonPanel.open" />
 
-      <!-- 独立代理不属于任何设备，所以挂在应用层，而不是设备工作区里 -->
+      <!-- 网络代理不属于任何设备，所以挂在应用层，而不是设备工作区里 -->
       <ProxyServerPanel v-if="store.proxyPanelOpen" />
 
       <UpdatePanel v-if="store.updateOpen" />

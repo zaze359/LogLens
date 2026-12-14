@@ -1556,7 +1556,7 @@ pub fn start_proxy_capture(
             .map_err(|e| format!("状态锁异常: {e}"))?;
         if !runtime.running() {
             return Err(
-                "还没有开启代理。请先在顶栏点「代理」并开启，再回来开始原生接口采集。".to_string(),
+                "还没有开启代理。请先在左侧「网络代理」里开启，再回来开始原生接口采集。".to_string(),
             );
         }
     }
@@ -2115,7 +2115,7 @@ pub fn start_proxy_server(
     let endpoint = runtime.ensure_listener(port)?;
     crate::error_log::record_flow(
         "proxy.server",
-        "独立代理已开启",
+        "网络代理已开启",
         &format!("endpoint={endpoint} devices={}", runtime.devices().len()),
     );
     Ok(proxy_status(&runtime))
@@ -2140,7 +2140,7 @@ pub fn stop_proxy_server(state: State<'_, AppState>) -> Result<(), String> {
     }
     crate::error_log::record_flow(
         "proxy.server",
-        "独立代理已关闭",
+        "网络代理已关闭",
         &format!("devices={devices} listener_stopped={}", devices == 0),
     );
     Ok(())

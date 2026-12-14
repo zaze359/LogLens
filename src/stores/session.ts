@@ -256,12 +256,12 @@ export interface AppState {
    */
   capturePrefs: Record<string, DeviceCaptureOptions>
   /**
-   * 独立代理面板（不属于任何设备）：本地开一个 HTTP 代理，接收所有把代理指向它的客户端。
+   * 网络代理面板（不属于任何设备）：本地开一个 HTTP 代理，接收所有把代理指向它的客户端。
    * 它和设备里的「开始原生采集」分开——后者只是自动帮某台设备设好代理。
    */
   proxyPanelOpen: boolean
   /**
-   * 独立代理的运行状态。放在 store 而不是面板组件里：顶栏要常驻显示它，面板关掉后
+   * 网络代理的运行状态。放在 store 而不是面板组件里：侧栏要常驻显示它，面板关掉后
    * 状态也不能丢（面板关掉只是不看了，代理还在跑）。
    */
   proxyServer: ProxyServerStatus | null
@@ -348,7 +348,7 @@ function clone<T>(value: T): T {
 }
 
 let noticeTimer: ReturnType<typeof setTimeout> | null = null
-/** 独立代理运行期间刷新顶栏状态（来源数会变化）；不跑的时候为 null。 */
+/** 网络代理运行期间刷新侧栏状态（来源数会变化）；不跑的时候为 null。 */
 let proxyServerTimer: ReturnType<typeof setInterval> | null = null
 export function setNotice(text: string, recordFlow = true): void {
   store.notice = text
@@ -622,14 +622,14 @@ export async function startProxyServer(): Promise<void> {
   const status = await ipc.startProxyServer(0)
   store.proxyServer = status
   syncProxyServerTimer()
-  reportClientFlow('proxy.server', '独立代理已开启', `endpoint=${status.endpoint}`)
+  reportClientFlow('proxy.server', '网络代理已开启', `endpoint=${status.endpoint}`)
 }
 
 export async function stopProxyServer(): Promise<void> {
   await ipc.stopProxyServer()
   store.proxyServer = null
   syncProxyServerTimer()
-  reportClientFlow('proxy.server', '独立代理已关闭', '')
+  reportClientFlow('proxy.server', '网络代理已关闭', '')
 }
 
 /** Stop the mirror poll so it does not outlive the window or pile up. */
@@ -1115,7 +1115,7 @@ export function showDeviceWorkspace(serial: string): void {
  * 让日志面板对准这台设备的日志。
  *
  * 没有日志时**不清空视图** —— 日志面板此刻是不可见的（界面显示「去抓一份」），而清空会
- * 顺手把 `deviceStream` 置空，让顶栏的「停止实时抓取」在另一台设备还在抓的时候消失。
+ * 顺手把 `deviceStream` 置空，让设备采集条上的「停止抓取」在该设备不再抓取时消失。
  */
 function focusDeviceLog(serial: string): void {
   const current = store.tabs.find((tab) => tab.id === store.activeId)

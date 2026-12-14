@@ -2361,7 +2361,7 @@ fn unnamed_source(
     let entry = table.entry(ip).or_insert_with(|| {
         crate::error_log::record_flow(
             "proxy.route",
-            "未绑定来源，归入独立代理",
+            "未绑定来源，归入网络代理",
             &format!("source={ip}"),
         );
         UnnamedSource::default()
@@ -2506,13 +2506,13 @@ impl ProxyCapture {
             let runtime = runtime.lock().unwrap_or_else(|p| p.into_inner());
             if !runtime.running() {
                 return Err(
-                    "还没有开启代理。请先在顶栏点「代理」并开启，再回到这里开始原生接口采集。"
+                    "还没有开启代理。请先在左侧「网络代理」里开启，再回到这里开始原生接口采集。"
                         .to_string(),
                 );
             }
             runtime
                 .endpoint()
-                .ok_or_else(|| "代理没有在监听，请先在顶栏「代理」里重新开启。".to_string())?
+                .ok_or_else(|| "代理没有在监听，请先在左侧「网络代理」里重新开启。".to_string())?
         };
         let shared = Arc::new(Mutex::new(ProxyBuffer::default()));
         let stop = Arc::new(AtomicBool::new(false));
@@ -2561,7 +2561,7 @@ impl ProxyCapture {
                 ip.map(|v| v.to_string()).unwrap_or_default(),
                 match ip {
                     Some(_) => "按来源 IP 分流到本设备",
-                    None => "未识别设备 IP，请求将显示在独立代理页",
+                    None => "未识别设备 IP，请求将显示在网络代理页",
                 }
             ),
         );
@@ -2573,7 +2573,7 @@ impl ProxyCapture {
                 device_ip: ip.map(|addr| addr.to_string()).unwrap_or_default(),
                 allowed_sources: match ip {
                     Some(addr) => format!("{addr}（按来源 IP 分流）"),
-                    None => "未识别设备 IP：请求会显示在独立代理页".to_string(),
+                    None => "未识别设备 IP：请求会显示在网络代理页".to_string(),
                 },
             },
             shared,
@@ -2783,8 +2783,8 @@ mod tests {
         let mut runtime = ProxyRuntime::new();
         let endpoint = runtime
             .ensure_listener_at(Ipv4Addr::LOCALHOST, 0)
-            .expect("应能开启独立代理");
-        let mut client = TcpStream::connect(&endpoint).expect("应能连上独立代理");
+            .expect("应能开启网络代理");
+        let mut client = TcpStream::connect(&endpoint).expect("应能连上网络代理");
         let request = format!(
             "GET http://127.0.0.1:{upstream_port}/standalone HTTP/1.1\r\nHost: 127.0.0.1:{upstream_port}\r\nConnection: close\r\n\r\n"
         );
@@ -2804,7 +2804,7 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert_eq!(&rows.len(), &1, "独立代理应把这个来源的请求收下来");
+        assert_eq!(&rows.len(), &1, "网络代理应把这个来源的请求收下来");
         assert_eq!(rows[0].path, "/standalone");
         runtime.shutdown();
         server.join().unwrap();
@@ -2967,7 +2967,7 @@ mod tests {
     }
 
     /// 行为变更（PRD 决策）：设备地址读不到时，它的流量**不再**被兜底认领，而是归入
-    /// 未绑定来源（独立代理页），由 UI 明确提示。原兜底会把陌生客户端混进设备表格。
+    /// 未绑定来源（网络代理页），由 UI 明确提示。原兜底会把陌生客户端混进设备表格。
     #[test]
     fn an_unknown_device_address_never_claims_arbitrary_sources() {
         let unbound = vec![unbound_route("SERIAL-A")];

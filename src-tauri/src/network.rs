@@ -56,7 +56,7 @@ pub struct NetworkRequest {
     /// 半截 JSON 不是合法 JSON，UI 要明确说明，不能让用户对着格式化按钮猜。
     pub response_truncated: bool,
     /// 超限时完整响应体的落盘副本 token。非空即可用 `read_network_body` 分段读取全文；
-    /// 为空表示响应未超 2MB（response_body 已完整）或二进制响应不落盘。
+    /// 为空表示这份响应没有落盘（二进制响应不落盘，或落盘目录不可用）。
     pub body_id: String,
     /// Transport-level failure (DNS, TLS, connection reset). Empty on success.
     pub error: String,
