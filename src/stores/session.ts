@@ -1027,25 +1027,81 @@ export function deviceStateLabel(device: AdbDevice | null): string {
 }
 
 /**
- * Reads adb status and the device list into the global store. Runs on startup and whenever
- * the picker opens or `刷新设备` is clicked — never per workspace, so the list is always
- * consistent with what adb actually sees.
+ * 连续插拔时会有多个刷新在飞；只有最后一次的结果允许落到 store，
+ * 否则较慢的旧快照会把新状态写回去，也会重复弹提示。
+ */
+let deviceRefreshSeq = 0
+
+/**
+ * Reads adb status and the device list into the global store. Runs on startup, whenever
+ * the picker opens / `刷新设备` is clicked, and when adb reports a device change.
  *
  * It never changes `activeSerial`: which workspace is on screen is the user's decision, not
  * something a refresh may silently repoint (that would swap the content under their feet).
+ * Returns whether this result actually landed (false = a newer refresh superseded it).
  */
-export async function refreshDevices(quiet = false): Promise<void> {
-  if (!store.tauriReady) return
+export async function refreshDevices(quiet = false): Promise<boolean> {
+  if (!store.tauriReady) return false
+  const seq = ++deviceRefreshSeq
   store.devicesLoading = true
   try {
-    store.adbStatus = await ipc.adbStatus()
-    store.devices = store.adbStatus.available ? await ipc.listAdbDevices() : []
+    const status = await ipc.adbStatus()
+    const devices = status.available ? await ipc.listAdbDevices() : []
+    if (seq !== deviceRefreshSeq) return false
+    store.adbStatus = status
+    store.devices = devices
+    return true
   } catch (e) {
+    if (seq !== deviceRefreshSeq) return false
     store.adbStatus = null
     store.devices = []
     if (!quiet) store.error = errorMessage(e)
+    return false
   } finally {
-    store.devicesLoading = false
+    if (seq === deviceRefreshSeq) store.devicesLoading = false
+  }
+}
+
+/**
+ * 订阅 adb 设备变化。事件只当作「列表变了」的信号 —— track-devices 的 serial 带前缀，
+ * 不能用来匹配工作区；权威列表一律由 refreshDevices 重新拉取。
+ * 只对已打开工作区的设备提示断开 / 恢复，返回 unlisten。
+ */
+export async function startDevicePresenceWatch(): Promise<() => void> {
+  let unlisten: (() => void) | null = null
+  try {
+    unlisten = await ipc.onDevicePresence(() => {
+      const before = new Map(store.devices.map((d) => [d.serial, d.state]))
+      void refreshDevices(true).then((applied) => {
+        if (applied) announceDevicePresenceChanges(before)
+      })
+    })
+  } catch {
+    // 非 Tauri 环境（纯 Vite dev）没有事件通道；手动刷新仍是完整可用的路径。
+  }
+  return () => unlisten?.()
+}
+
+/** 只对工作区里的设备、且真的跨越「可用 / 不可用」边界时提示，避免刷屏。 */
+function announceDevicePresenceChanges(before: Map<string, string>): void {
+  const after = new Map(store.devices.map((d) => [d.serial, d]))
+  for (const serial of store.deviceWorkspaces) {
+    const previous = before.get(serial)
+    const next = after.get(serial) ?? null
+    // 拔线后设备会从列表消失，插回时 before 里没有旧状态；按「可用 / 不可用」跨界判断
+    // 才能同时覆盖「device → 消失」和「消失 → device」。
+    const wasReady = previous === 'device'
+    const isReady = next?.state === 'device'
+    if (wasReady === isReady) continue
+    const label = next?.model || serial
+    setNotice(
+      isReady
+        ? `${label} 已重新连接`
+        : next
+          ? `${label} 已断开（${deviceStateLabel(next)}）`
+          : `${label} 已断开`
+    )
+    return
   }
 }
 

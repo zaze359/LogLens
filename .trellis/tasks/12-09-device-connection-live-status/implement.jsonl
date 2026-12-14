@@ -1,0 +1,6 @@
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "Rust 线程/子进程生命周期、纯函数测试与边界约定"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "adb 不可用与管道异常时的中文错误与静默降级约定"}
+{"file": ".trellis/spec/frontend/hook-guidelines.md", "reason": "Tauri 事件订阅与 unlisten、定时器释放约定"}
+{"file": ".trellis/spec/frontend/state-management.md", "reason": "单例 store 中的请求竞态与刷新顺序保护"}
+{"file": ".trellis/spec/frontend/type-safety.md", "reason": "wire type 镜像与 ipc.ts 单一入口约定"}
+{"file": ".trellis/tasks/12-09-device-connection-live-status/research/adb-track-devices.md", "reason": "adb track-devices 实测输出格式与首批基线约束"}

@@ -60,7 +60,7 @@ pub struct NetworkRequest {
     pub body_id: String,
     /// Transport-level failure (DNS, TLS, connection reset). Empty on success.
     pub error: String,
-    /// `har` | `jsonl` | `cdp` | `mitm`
+    /// `proxy` | `cdp` | `har` | `jsonl` | `file`
     pub source: String,
     /// Which client produced this row: an adb serial for device captures, `ip` for the
     /// standalone proxy, empty for imported files.

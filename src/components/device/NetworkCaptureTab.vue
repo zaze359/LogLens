@@ -1,13 +1,12 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog'
+import { open as openDialog } from '@tauri-apps/plugin-dialog'
 import { openJsonPanel, openProxyPanel, refreshProxyServer, revealBodyFile, store } from '../../stores/session'
 import { toCurl } from '../../lib/curl'
 import { errorMessage, ipc } from '../../lib/ipc'
 import { reportClientFlow } from '../../lib/error-report'
 import { formatMillis, timeMillis } from '../../lib/time'
 import type {
-  BuiltinCaStatus,
   NetworkCaptureStatus,
   NetworkPollResult,
   NetworkRequest,
@@ -75,13 +74,6 @@ let bodyReadSeq = 0
 const proxyInput = ref('')
 const proxyState = ref<ProxyState | null>(null)
 const showAdvanced = ref(false)
-
-/** 内建 MITM 的解密白名单（原始文本，逗号 / 换行 / 空格分隔）。 */
-const decryptHosts = ref('')
-const caStatus = ref<BuiltinCaStatus | null>(null)
-/** 推送安装的结果提示：安装器还差用户点一下，这句话得留在界面上。 */
-const caNote = ref('')
-const caInstalling = ref(false)
 
 /**
  * The device that currently owns the proxy / CDP forward. The dialog can switch its picker
@@ -205,7 +197,7 @@ const proxyStartHint = computed(() => {
   if (!props.connected) return '设备已断开，重连后才能开始新的采集'
   // 代理是独立功能：没开启时引导用户先去开，而不是替用户偷偷拉起一个监听。
   if (!proxyLive.value) return '请先在左侧「网络代理」里开启代理，再开始原生接口采集'
-  if (proxyState.value?.active) return '设备上已有手动代理，先在下方还原再开始'
+  if (proxyState.value?.active) return '设备上已有手动代理，先在「手动代理设置」里点「清空」再开始'
   return ''
 })
 
@@ -230,7 +222,6 @@ function statusClass(row: NetworkRequest): string {
 function sourceLabel(row: NetworkRequest): string {
   if (row.source === 'cdp') return 'H5'
   if (row.source === 'proxy') return '原生'
-  if (row.source === 'mitm') return 'MITM'
   // The capture that produced this row is no longer live: after the last channel stops,
   // the table keeps showing what was captured and every row honestly reads "已停止".
   if (row.source && staleSources.value[row.source]) return '已停止'
@@ -662,84 +653,6 @@ async function pollAll(): Promise<void> {
   }
 }
 
-/** 内建 MITM 的白名单：逗号 / 中文逗号 / 换行 / 空格都算分隔符，空项丢弃。 */
-const decryptList = computed(() =>
-  decryptHosts.value
-    .split(/[\s,，]+/)
-    .map((item) => item.trim())
-    .filter(Boolean)
-)
-
-/** CA 状态只是提示，读不到不该挡住抓包。 */
-async function refreshCa(): Promise<void> {
-  try {
-    caStatus.value = await ipc.builtinCaStatus()
-  } catch {
-    caStatus.value = null
-  }
-}
-
-async function exportBuiltinCa(): Promise<void> {
-  error.value = ''
-  try {
-    const dest = await saveDialog({
-      title: '保存 LogLens 内建 CA 证书',
-      defaultPath: 'loglens-ca.pem',
-      filters: [{ name: '证书文件', extensions: ['pem', 'crt', 'cer'] }]
-    })
-    if (!dest) return
-    await ipc.exportBuiltinCa(dest)
-    await refreshCa()
-  } catch (e) {
-    error.value = errorMessage(e)
-  }
-}
-
-/**
- * 把当前表格里出现过的 CONNECT 域名一键填进白名单。
- *
- * 想「全解」可以直接填 `*`；这里给的是另一种取舍：只解已经见过的域名，清单看得见、删得掉。
- */
-function importObservedHosts(): void {
-  const seen = new Set(decryptList.value)
-  if (seen.has('*')) {
-    caNote.value = '已经是全解密（*），不需要再导入具体域名。'
-    return
-  }
-  const before = seen.size
-  for (const row of requests.value) {
-    if (row.method === 'CONNECT' && row.host) seen.add(row.host.trim())
-  }
-  if (seen.size === before) {
-    caNote.value = '当前表格里没有新的 CONNECT 域名。先跑一轮采集，域名就会出现在表里。'
-    return
-  }
-  decryptHosts.value = [...seen].join(', ')
-  caNote.value = `已从当前表格导入 ${seen.size - before} 个域名，共 ${seen.size} 个。重启采集后生效。`
-}
-
-/**
- * 推到设备并打开系统安装页。非 root 设备没有静默安装用户 CA 的接口，
- * 这里只能把「找到文件 → 进入安装入口」这两步自动化掉，最后一下点击必须由用户完成。
- */
-async function installCaOnDevice(): Promise<void> {
-  if (!props.serial) {
-    error.value = '请先选择一台已授权的设备'
-    return
-  }
-  error.value = ''
-  caInstalling.value = true
-  try {
-    caNote.value = await ipc.installCaOnDevice(props.serial)
-    await refreshCa()
-  } catch (e) {
-    caNote.value = ''
-    error.value = errorMessage(e)
-  } finally {
-    caInstalling.value = false
-  }
-}
-
 function beginLive(info: NetworkSessionInfo): void {
   if (fileMode.value || captures.value.length === 0) {
     requests.value = []
@@ -849,8 +762,7 @@ async function startProxy(): Promise<void> {
     await prepareLive()
     const info = await ipc.startProxyCapture({
       serial: props.serial,
-      port: 0,
-      decryptHosts: decryptList.value
+      port: 0
     })
     beginLive(info)
     traceFlow('capture.ui.start', '已提示重启被测 App', {
@@ -1107,9 +1019,8 @@ watch(
   () => [props.serial, props.active, props.connected] as const,
   async ([serial, active, connected], previous) => {
     if (!active) return
-    // 切到网络请求工具时确认代理与内建 CA 状态：两者都可能在别处刚变化。
+    // 切到网络请求工具时确认代理状态：它可能在别处刚变化。
     void refreshProxyServer()
-    void refreshCa()
     if (!serial) {
       report.value = null
       return
@@ -1120,7 +1031,6 @@ watch(
       report.value = null
       error.value = ''
       proxyState.value = null
-      caNote.value = ''
       // The open detail panel shows a request from the previous device.
       selected.value = null
     }
@@ -1229,58 +1139,15 @@ defineExpose({ shutdown, isCapturing: running })
           <span class="muted">{{ countLabel }}</span>
         </div>
 
-        <!-- 内建 MITM：解密是按域名逐项选，默认只记元数据 -->
-        <div class="net-decrypt">
-          <label class="net-decrypt-label" for="net-decrypt-hosts">解密域名</label>
-          <input
-            id="net-decrypt-hosts"
-            v-model="decryptHosts"
-            class="net-decrypt-input"
-            type="text"
-            :disabled="proxyRunning"
-            placeholder="* 全部解密，或 api.example.com, *.corp.cn（留空只记元数据）"
-          />
-          <span class="net-decrypt-ca">
-            CA {{ caStatus?.exists ? '已生成' : '未生成' }}
-          </span>
-          <button
-            class="btn btn-sm btn-primary"
-            :disabled="caInstalling || busy"
-            title="把证书推到设备的 Download，并打开系统安全页引导安装"
-            @click="installCaOnDevice"
-          >
-            {{ caInstalling ? '推送中…' : '推送证书' }}
-          </button>
-          <button
-            class="btn btn-sm btn-muted"
-            :disabled="proxyRunning"
-            title="把当前表格里出现过的 CONNECT 域名全部填进白名单"
-            @click="importObservedHosts"
-          >
-            导入表中域名
-          </button>
-          <button class="btn btn-sm btn-muted" :disabled="busy" @click="exportBuiltinCa">
-            导出 CA
-          </button>
-        </div>
-        <p v-if="caNote" class="net-decrypt-note">{{ caNote }}</p>
-        <p class="net-decrypt-hint">
-          留空 = 完全不解密，只记 CONNECT 域名与耗时。填 <code>*</code>
-          即解密全部，可用 <code>*.example.com</code> 收窄到某个域。全解密不会切断非 HTTP
-          流量：只有客户端自报支持 HTTP/1.1 的隧道才会被解密，MQTT、私有协议与仅 HTTP/2
-          的连接原样透传（表里会写明原因）。设备需先信任导出的 CA，且目标包不能固定证书；只走
-          HTTP/2 的接口请用下面的「外部 MITM 采集」。
-        </p>
-        <p class="net-decrypt-hint">
-          只对<b>信任该 CA 的 App</b> 生效：targetSdk ≥ 24 的 App 默认只信系统 CA，装在设备里的
-          用户 CA 对它无效（Charles / Fiddler / mitmproxy 抓它同样失败）。抓第三方 App 只能用带
-          root 的设备；抓自家 App，在 <code>network_security_config</code> 里加
-          <code>&lt;certificates src="user"/&gt;</code> 或 <code>@raw</code> 一次即可。
-        </p>
-        <p class="net-decrypt-hint">
-          装 CA 本身还有两个前提：设备已设<b>屏幕锁定</b>（Android 11+ 强制），以及从<b>系统设置</b>
-          里安装 —— 部分 ROM 会拦截一切外部来源，点证书文件只会弹「请到设置中安装」的框。
-        </p>
+        <!-- 能力边界只说结论：内建代理不解 HTTPS，所以不再解释 CA / 解密条件 -->
+        <ul class="net-capability">
+          <li>
+            <b>原生接口</b>（内建代理）：支持 HTTP 明文全文；HTTPS 不解密，只记域名、SNI、耗时与字节数。
+          </li>
+          <li>
+            <b>H5 采集</b>（WebView CDP）：支持 WebView 内的 HTTPS 明文；不支持 App 的原生接口请求，那部分请用原生抓包。
+          </li>
+        </ul>
 
         <!-- 未开启代理时，与其让按钮置灰，不如直接给一个能点的引导按钮 -->
         <p v-if="!proxyLive && !proxyRunning" class="net-start-hint">
@@ -1294,19 +1161,6 @@ defineExpose({ shutdown, isCapturing: running })
           原生采集已开启。如果被测 App 在此之前已经在运行，请<b>完全退出并重新打开它</b>；
           已运行的进程不会继承新代理，继续请求仍会直连。
         </p>
-
-        <!-- 用户只关心能力边界：每条通道一句话说清支持什么、不支持什么 -->
-        <ul class="net-capability">
-          <li>
-            <b>原生接口</b>（内建代理）：支持 HTTP 明文全文；HTTPS 默认只记域名、SNI、耗时与字节数，
-            在上面填了解密域名（或 <code>*</code>）并让设备信任 CA 后，才拿得到明文。采集结束会把设备代理清空为直连。
-          </li>
-          <li>
-            <b>H5 采集</b>（WebView CDP）：支持 WebView 内的 HTTPS 明文；不支持 App 的原生接口请求，
-            那部分请用原生抓包。
-          </li>
-        </ul>
-
 
         <!-- 请求筛选：与时间轴区间叠加生效，清空后只剩真实请求 -->
         <div v-if="requests.length > 0" class="net-filters">
@@ -1490,7 +1344,7 @@ defineExpose({ shutdown, isCapturing: running })
         <!-- 手动代理：给 Charles / Fiddler 这类外部工具用，与内建代理采集互斥 -->
         <div class="net-advanced">
           <button class="btn btn-ghost btn-sm" @click="showAdvanced = !showAdvanced">
-            {{ showAdvanced ? '收起' : '展开' }} · 手动 MITM 代理设置（外部抓包工具）
+            {{ showAdvanced ? '收起' : '展开' }} · 手动代理设置（外部抓包工具）
           </button>
           <div v-if="showAdvanced" class="net-advanced-body">
             <div class="form-row">

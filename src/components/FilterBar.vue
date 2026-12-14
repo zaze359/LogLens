@@ -16,9 +16,12 @@ import {
 } from '../stores/session'
 
 import SearchableSelect from './SearchableSelect.vue'
+import RulePickerDialog from './RulePickerDialog.vue'
 
 const search = ref(store.filter.search)
 const exclude = ref(store.filter.exclude)
+/** 规则库改为按需打开，不再常驻日志面板左侧。 */
+const ruleDialogOpen = ref(false)
 
 /* --------------------------------------------------- search history UI ---- */
 
@@ -241,6 +244,9 @@ function toggleOrder(): void {
     </div>
 
     <div class="filter-row">
+      <button class="btn btn-sm" title="打开规则库，搜索并选择一条规则" @click="ruleDialogOpen = true">
+        添加规则
+      </button>
       <template v-if="store.filter.group">
         <span class="active-rule">规则已应用 · {{ groupSummary(store.filter.group) }}</span>
         <span class="filter-label">与快捷筛选</span>
@@ -250,7 +256,7 @@ function toggleOrder(): void {
         </select>
         <button class="btn btn-ghost btn-sm" @click="clearRule">移除规则</button>
       </template>
-      <span v-else class="muted">未应用规则：从左侧选择内置模板或自定义规则，也可只使用上方快捷筛选</span>
+      <span v-else class="muted">未应用规则：点「添加规则」从规则库选择，也可只使用上方快捷筛选</span>
       <!-- These act on the current filter/result set, so they belong to the log panel (this
            bar) rather than the always-on top bar; they hide with the panel. -->
       <div class="spacer" />
@@ -259,5 +265,7 @@ function toggleOrder(): void {
         导出命中结果
       </button>
     </div>
+
+    <RulePickerDialog v-if="ruleDialogOpen" @close="ruleDialogOpen = false" />
   </div>
 </template>

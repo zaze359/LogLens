@@ -28,6 +28,9 @@ import {
 } from '../stores/session'
 import type { RuleSection } from '../stores/session'
 
+/** 规则库既可常驻侧栏，也可放进「添加规则」弹窗；弹窗下选中后由父组件关闭自己。 */
+const emit = defineEmits<{ applied: [] }>()
+
 const editorRule = ref<Rule | null>(null)
 const editorCategory = ref<RuleCategory | null>(null)
 const confirmDeleteId = ref('')
@@ -50,6 +53,16 @@ function create(categoryId: string = UNCATEGORIZED): void {
 
 function copyTemplate(rule: Rule): void {
   editorRule.value = ruleFromTemplate(rule)
+}
+
+function chooseRule(rule: Rule): void {
+  applyRule(rule)
+  emit('applied')
+}
+
+function onClearRule(): void {
+  clearRule()
+  emit('applied')
 }
 
 async function onSave(rule: Rule): Promise<void> {
@@ -158,7 +171,7 @@ async function onDeleteCategory(id: string): Promise<void> {
             class="rule-item"
             :class="{ active: store.activeRuleId === rule.id }"
             :title="rule.description"
-            @click="applyRule(rule)"
+            @click="chooseRule(rule)"
           >
             <span class="rule-dot" :style="{ background: rule.color || '#38bdf8' }" />
             <div class="rule-body">
@@ -183,7 +196,7 @@ async function onDeleteCategory(id: string): Promise<void> {
       <p v-if="visibleSections.length === 0" class="empty-hint">
         {{ searching ? '没有匹配的规则或分组，试试更短的关键词。' : '还没有规则，点击「+ 规则」开始。' }}
       </p>
-      <button v-if="store.activeRuleId" class="btn btn-sm" style="width:100%;justify-content:center;margin-top:8px" @click="clearRule">
+      <button v-if="store.activeRuleId" class="btn btn-sm" style="width:100%;justify-content:center;margin-top:8px" @click="onClearRule">
         清除当前规则
       </button>
     </div>

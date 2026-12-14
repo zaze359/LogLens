@@ -6,7 +6,7 @@
 //!   through `adb forward`, waits for a page target, enables `Network` and turns the
 //!   event stream into [`NetworkRequest`] rows. It changes **nothing** on the device
 //!   except the port forward, which is always removed on stop.
-//! * [`ProxyGuard`] owns the global HTTP proxy setting for the MITM route. Setting a
+//! * [`ProxyGuard`] owns the global HTTP proxy setting for the native proxy capture route. Setting a
 //!   proxy is the one capture action that can leave a device offline if the app crashes,
 //!   so the previous value is remembered and restored on stop and in `Drop`.
 
@@ -67,7 +67,7 @@ pub fn device_tz_offset(adb_path: &Path, serial: &str) -> i32 {
 }
 
 // ---------------------------------------------------------------------------
-// Device proxy: used only by the MITM route, never by CDP.
+// Device proxy: used only by the native proxy capture route, never by CDP.
 // ---------------------------------------------------------------------------
 
 fn proxy_args(serial: &str, script: &str) -> Vec<String> {

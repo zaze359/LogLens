@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "cargo test --lib 与子进程清理检查"}
+{"file": ".trellis/spec/frontend/quality-guidelines.md", "reason": "npm run build 与禁用模式检查"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Rust 事件 payload 与前端 wire type 的跨层一致性检查"}
+{"file": ".trellis/tasks/12-09-device-connection-live-status/research/adb-track-devices.md", "reason": "核对首批不提示与事件格式的前提是否成立"}

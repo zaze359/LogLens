@@ -584,6 +584,10 @@ mark { background: rgba(250, 204, 21, .3); color: #ffe9a3; border-radius: 2px; }
 .modal-head { border-bottom: 1px solid var(--border); font-weight: 600; }
 .modal-foot { border-top: 1px solid var(--border); justify-content: flex-end; }
 .modal-body { padding: 16px; overflow-y: auto; }
+/* 规则库弹窗：完整复用侧栏，只是不再常驻日志面板。 */
+.rule-picker-modal { width: min(720px, 94vw); }
+.rule-picker-modal .modal-body { padding: 0; overflow: hidden; }
+.rule-picker-modal .sidebar { width: 100%; height: min(72vh, 620px); border-right: 0; }
 .form-row { display: flex; gap: 10px; align-items: center; margin-bottom: 12px; }
 .form-label { width: 72px; flex: none; color: var(--text-dim); font-size: 12px; }
 
@@ -914,7 +918,6 @@ mark { background: rgba(250, 204, 21, .3); color: #ffe9a3; border-radius: 2px; }
 }
 .net-bar.proxy { background: var(--accent); }
 .net-bar.cdp { background: var(--ok); }
-.net-bar.mitm { background: var(--warning); }
 .net-bar { cursor: pointer; }
 /* 条只有 5px 高，靠伪元素把可点/可悬停的高度撑到泳道间距，别让人瞄不准。 */
 .net-bar::after { content: ''; position: absolute; left: 0; right: 0; top: -1px; bottom: -1px; }
@@ -940,22 +943,6 @@ mark { background: rgba(250, 204, 21, .3); color: #ffe9a3; border-radius: 2px; }
 
 .net-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
 .net-controls .muted { font-size: 11px; }
-
-/* 内建 MITM 的白名单：默认留空 = 只记元数据，所以输入框不抢眼但要看得见 */
-.net-decrypt { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
-.net-decrypt-label { font-size: 11px; color: var(--text-dim); white-space: nowrap; }
-.net-decrypt-input {
-  flex: 1 1 260px; min-width: 170px; max-width: 460px;
-  padding: 5px 8px; font-size: 12px;
-  font-family: var(--font-mono, ui-monospace, monospace);
-  color: var(--text); background: var(--bg-2);
-  border: 1px solid var(--border); border-radius: 6px;
-}
-.net-decrypt-input:focus { outline: none; border-color: var(--accent); }
-.net-decrypt-input:disabled { opacity: .55; cursor: not-allowed; }
-.net-decrypt-ca { font-size: 11px; color: var(--text-dim); white-space: nowrap; }
-.net-decrypt-note { margin: 0 0 6px; font-size: 11px; line-height: 1.5; color: var(--accent); }
-.net-decrypt-hint { margin: 0 0 10px; font-size: 11px; line-height: 1.5; color: var(--text-dim); }
 
 .net-table-wrap { border: 1px solid var(--border); border-radius: 8px; overflow: auto; max-height: 300px; }
 .net-table { width: 100%; border-collapse: collapse; font-size: 12px; }
@@ -1195,9 +1182,6 @@ mark { background: rgba(250, 204, 21, .3); color: #ffe9a3; border-radius: 2px; }
 .net-source { font-size: 10px; padding: 1px 5px; border-radius: 7px; background: var(--bg-3); color: var(--text-dim); }
 .net-source.cdp { color: var(--ok); background: rgba(52, 211, 153, .12); }
 .net-source.proxy { color: var(--accent); background: var(--accent-soft); }
-.net-source.mitm { color: var(--warning); background: rgba(251, 191, 36, .14); }
-
-/* 外部 MITM：环境自检 / CA / 信任条件 / 启停的单入口面板 */
 
 /* ---------- client error log ---------- */
 .error-log-entry { position: relative; }

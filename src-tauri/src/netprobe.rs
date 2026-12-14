@@ -1,15 +1,11 @@
 //! "Which capture routes are open on this device?" — a read-only capability probe.
 //!
-//! The answer to "can I see HTTPS plaintext without touching the app" is decided by the
-//! device, not by the tool. Three facts settle it:
-//!
-//!   1. a `webview_devtools_remote_<pid>` socket means CDP can read WebView HTTPS
-//!      plaintext with no root and no certificate (Android lets a *debuggable* app keep
-//!      WebView debugging on even in a `user` build);
-//!   2. a root shell means a MITM CA can be promoted into the system trust store, which
-//!      unlocks plaintext for *all* apps including native OkHttp;
-//!   3. a debuggable target package helps only if its APK declares `debug-overrides`
-//!      trusting user CAs — `debuggable` alone does **not** make Android 7+ trust them.
+//! The built-in proxy never decrypts HTTPS: it relays tunnels and records the CONNECT target
+//! plus the TLS SNI. So exactly one fact decides whether plaintext is reachable at all:
+//! a `webview_devtools_remote_<pid>` socket means CDP can read WebView HTTPS plaintext with
+//! no root and no certificate (Android lets a *debuggable* app keep WebView debugging on even
+//! in a `user` build). Everything else — native OkHttp, Cronet, system traffic — is metadata
+//! only: domain, SNI, timing, byte counts.
 //!
 //! Every probe here is a read-only `adb shell` command. The one stateful step, an
 //! `adb forward` used to query `/json/version`, is removed immediately afterwards.
@@ -61,7 +57,7 @@ pub struct DeviceEvidence {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct CaptureRoute {
-    /// `cdp` | `mitm-root` | `mitm-debug` | `proxy-metadata`
+    /// `cdp` | `proxy-metadata`
     pub id: String,
     pub label: String,
     pub https_plaintext: bool,
@@ -348,50 +344,6 @@ pub fn assess(evidence: &DeviceEvidence) -> (Vec<CaptureRoute>, String, String) 
         ],
     });
 
-    let root_open = evidence.root_shell || evidence.adb_root_likely;
-    routes.push(CaptureRoute {
-        id: "mitm-root".into(),
-        label: "MITM + 系统证书：全设备 HTTPS 明文".into(),
-        https_plaintext: true,
-        coverage: "全设备 HTTP(S)，含原生 OkHttp 请求".into(),
-        available: root_open,
-        reason: if root_open {
-            "设备有 root / 非生产构建，可把 MITM CA 放进系统信任区，覆盖所有 App。".into()
-        } else {
-            format!(
-                "Android {}（{} 构建）没有 root：su 不可用，adb root 在 production build 上会被拒绝，系统 CA 目录不可写。",
-                evidence.android_release, evidence.build_type
-            )
-        },
-        steps: vec![
-            "把 MITM 根证书按 subject_hash_old 命名后写入 /system/etc/security/cacerts/（Android 14+ 还需处理 APEX conscrypt 挂载）".into(),
-            "开启内建代理采集，解密域名填 * 覆盖全部主机".into(),
-            "结束时删除代理设置，恢复设备网络".into(),
-        ],
-    });
-
-    let debug_pkg = evidence.packages.iter().find(|p| p.debuggable);
-    routes.push(CaptureRoute {
-        id: "mitm-debug".into(),
-        label: "MITM + 用户证书：需 APK 已声明 debug-overrides".into(),
-        https_plaintext: false,
-        coverage: "取决于 APK 的网络安全配置".into(),
-        available: debug_pkg.is_some(),
-        reason: if let Some(p) = debug_pkg {
-            format!(
-                "{} 是 DEBUGGABLE（targetSdk {}），但 Android 7+ 的 App 默认仍不信任用户 CA；体检看不到 APK 是否声明了 <debug-overrides>，因此这条只是「可能可行、尚未验证」——装用户 CA 实测，能看到带请求头/响应体的明文才算放行，只有 CONNECT/SNI 加握手失败则说明未放行。有 CertificatePinner 时即使放行也无效。",
-                p.package, p.target_sdk
-            )
-        } else {
-            "所选包都不是 debuggable，用户安装的 CA 证书对这些 App 完全不生效。".into()
-        },
-        steps: vec![
-            "先实测：装用户 CA + 设代理，看目标 App 是否报证书错误".into(),
-            "若报 SSLHandshakeException，说明 APK 未放行，只能退回 CDP 或元数据路线".into(),
-            "有证书固定（CertificatePinner）时即使放行也不会成功".into(),
-        ],
-    });
-
     routes.push(CaptureRoute {
         id: "proxy-metadata".into(),
         label: "代理元数据：明看 HTTP，暗看域名与时序".into(),
@@ -400,31 +352,23 @@ pub fn assess(evidence: &DeviceEvidence) -> (Vec<CaptureRoute>, String, String) 
         available: true,
         reason: "不需要任何信任配置，任何时候都可用；HTTPS 只能看到目标域名，看不到 URL 路径与内容。".into(),
         steps: vec![
-            "开启内建代理采集，解密域名留空（只记元数据）".into(),
+            "开启内建代理采集".into(),
             "HTTPS 请求以 CONNECT host:443 形式出现，可统计域名、耗时与失败".into(),
             "或改用 VpnService 型工具导出 HAR / PCAP 拿 SNI、DNS 与连接时序".into(),
         ],
     });
 
-    // A deterministic route beats a conditional one. `mitm-debug` is "maybe, after a
-    // certificate test", so it is offered as an option but never as the recommendation —
-    // otherwise the UI would tell the user to do work that may be impossible anyway.
+    // 只有 CDP 能拿到明文，所以「推荐」就是：能拿到就选它，否则退回元数据。
     let recommended = routes
         .iter()
         .find(|r| r.available && r.https_plaintext)
-        .or_else(|| {
-            routes
-                .iter()
-                .find(|r| r.id == "proxy-metadata" && r.available)
-        })
+        .or_else(|| routes.iter().find(|r| r.id == "proxy-metadata" && r.available))
         .map(|r| r.id.clone())
         .unwrap_or_else(|| "proxy-metadata".into());
 
     let summary = match recommended.as_str() {
-        "cdp" => "这台设备可以不改 App、不 root 就拿到 HTTPS 明文：走 WebView CDP。注意只覆盖 WebView 发出的请求，原生接口仍需代理路线。".to_string(),
-        "mitm-root" => "设备可 root，走 MITM + 系统证书可以拿到全 App 的 HTTPS 明文。".to_string(),
-        "mitm-debug" => "目标包是 debug 包，先实测用户 CA 是否被信任；不放行就退回 CDP / 元数据路线。".to_string(),
-        _ => "在当前设备上拿不到 HTTPS 明文：只能看明文 HTTP、HTTPS 域名与连接时序。要明文需要 WebView 调试通道或系统证书权限。".to_string(),
+        "cdp" => "这台设备可以不改 App、不 root 就拿到 HTTPS 明文：走 WebView CDP。注意只覆盖 WebView 发出的请求，原生接口只能看域名与时序。".to_string(),
+        _ => "在当前设备上拿不到 HTTPS 明文：只能看明文 HTTP、HTTPS 域名与连接时序。要明文需要 WebView 调试通道。".to_string(),
     };
     (routes, recommended, summary)
 }
@@ -449,7 +393,7 @@ pub fn probe(adb_path: &Path, serial: &str, packages: &[String]) -> Result<Probe
     let mut probed = parse_package_flags(&adb::shell_probe(adb_path, serial, PACKAGE_FLAGS_SCRIPT));
     if probed.is_empty() {
         // 极少数定制 ROM 的 dumpsys 缩进不一样：退回逐个探测。限 24 个包，够判断有没有
-        // DEBUGGABLE 的包（`mitm-debug` 路线只关心「有没有」）。
+        // DEBUGGABLE 的包（CDP 路线只关心「有没有」）。
         let list: Vec<String> = if packages.is_empty() {
             list_packages(adb_path, serial)
         } else {
@@ -649,16 +593,19 @@ mod tests {
         let (routes, recommended, _) = assess(&e);
         assert_eq!(recommended, "cdp");
         assert!(routes[0].available && routes[0].https_plaintext);
-        assert!(!routes[1].available);
-        assert!(routes[3].available);
+        assert!(routes[1].available, "元数据路线永远可用");
+        assert!(!routes[1].https_plaintext, "代理只看域名与时序，没有明文");
     }
 
+    /// root 不再解锁任何东西：内建代理不解密，root 只是设备的一个属性。
     #[test]
-    fn root_unlocks_full_device_plaintext() {
+    fn root_does_not_unlock_https_plaintext() {
         let (routes, recommended, _) = assess(&evidence(vec![], true, vec![]));
-        assert_eq!(recommended, "mitm-root");
-        assert!(routes[1].available && routes[1].https_plaintext);
-        assert!(!routes[0].available);
+        assert_eq!(recommended, "proxy-metadata");
+        assert!(
+            !routes.iter().any(|r| r.https_plaintext && r.available),
+            "没有 WebView 通道时不能承诺任何 HTTPS 明文"
+        );
     }
 
     #[test]
@@ -674,26 +621,8 @@ mod tests {
         );
         let (routes, recommended, summary) = assess(&e);
         assert_eq!(recommended, "proxy-metadata");
-        assert!(!routes.iter().take(3).any(|r| r.available));
+        assert!(!routes.iter().any(|r| r.available && r.https_plaintext));
         assert!(summary.contains("拿不到 HTTPS 明文"));
-    }
-
-    #[test]
-    fn debuggable_alone_never_claims_https_plaintext() {
-        let e = evidence(
-            vec![],
-            false,
-            vec![PackageProbe {
-                package: "com.x".into(),
-                debuggable: true,
-                target_sdk: 36,
-            }],
-        );
-        let (routes, recommended, _) = assess(&e);
-        let debug = routes.iter().find(|r| r.id == "mitm-debug").unwrap();
-        assert!(debug.available);
-        assert!(!debug.https_plaintext, "debuggable 不等于信任用户 CA");
-        assert_eq!(recommended, "proxy-metadata");
     }
 
     // Opt-in: cd src-tauri && cargo test --lib -- --ignored --nocapture

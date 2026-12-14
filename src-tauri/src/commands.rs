@@ -28,7 +28,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, State};
 
 const MAX_OPEN_SESSIONS: usize = 4;
 
@@ -1534,7 +1534,6 @@ pub fn start_cdp_capture(
 /// so a crash cannot leave the phone dialling a dead port.
 #[tauri::command]
 pub fn start_proxy_capture(
-    app: AppHandle,
     options: ProxyCaptureOptions,
     state: State<'_, AppState>,
 ) -> Result<NetworkSessionInfo, String> {
@@ -1543,9 +1542,6 @@ pub fn start_proxy_capture(
         return Err("请先选择一台已授权的设备".to_string());
     }
     let adb_path = require_adb()?;
-    // Decryption is opt-in per domain: an empty whitelist never even creates the CA, so a
-    // user who only wants metadata never gets certificate files written to disk.
-    let decrypt = build_decrypt(&app, &options.decrypt_hosts)?;
     // The listen port belongs to the proxy feature; a device capture only binds to whatever
     // endpoint that proxy already publishes. Fail early with a message that names the fix,
     // so the UI never has to guess why a "start" did nothing.
@@ -1576,7 +1572,7 @@ pub fn start_proxy_capture(
             .lock()
             .map_err(|e| format!("状态锁异常: {e}"))?;
         if guards.contains_key(&serial) {
-            return Err("该设备已有手动设置的代理。请先在「MITM 代理设置」里点「还原」，再开始原生接口采集。".to_string());
+            return Err("该设备已有手动设置的代理。请先在「手动代理设置（外部抓包工具）」里点「清空」，再开始原生接口采集。".to_string());
         }
         // 前端刷新 / 崩溃后，这台设备上一轮的原生采集还在后端跑，而前端已经丢了它的 id，
         // 既停不掉也关不掉。再点开始时直接替换，否则会永远卡在「已经在运行」。
@@ -1597,7 +1593,6 @@ pub fn start_proxy_capture(
         &serial,
         netcapture::device_tz_offset(&adb_path, &serial),
         id.clone(),
-        decrypt,
     )?;
     let endpoint = capture.info().endpoint.clone();
     let device_ip = capture.info().device_ip;
@@ -1863,160 +1858,9 @@ pub fn import_network_capture(
     Ok(info)
 }
 
-/* ------------------------------------------------- built-in TLS termination --- */
-
-/// `<app config>/mitm` — the built-in CA's home.
-///
-/// The name stays `mitm` (rather than `ca`) so an existing install keeps using the
-/// certificate its `@raw` copy or device trust store was set up for.
-fn builtin_ca_dir(app: &AppHandle) -> Result<std::path::PathBuf, String> {
-    app.path()
-        .app_config_dir()
-        .map(|dir| dir.join("mitm"))
-        .map_err(|e| format!("无法定位应用数据目录: {e}"))
-}
-
-/// Turn the requested whitelist into a live decryption policy, or `None` for metadata-only.
-fn build_decrypt(
-    app: &AppHandle,
-    hosts: &[String],
-) -> Result<Option<Arc<crate::proxy::Decrypt>>, String> {
-    let hosts: Vec<String> = hosts
-        .iter()
-        .map(|host| host.trim().to_string())
-        .filter(|host| !host.is_empty())
-        .collect();
-    if hosts.is_empty() {
-        return Ok(None);
-    }
-    // Fail fast on a pattern that would match nothing (typo) or everything (breaks non-HTTP).
-    crate::tls::validate_patterns(&hosts)?;
-    let ca = crate::tls::CertAuthority::load_or_create(&builtin_ca_dir(app)?)?;
-    Ok(Some(crate::proxy::Decrypt::new(hosts, Arc::new(ca))))
-}
-
-/// 内置 CA 的位置与是否已生成，供面板展示「装哪张证书」。
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BuiltinCaStatus {
-    pub dir: String,
-    pub path: String,
-    pub exists: bool,
-}
-
-#[tauri::command]
-pub fn builtin_ca_status(app: AppHandle) -> Result<BuiltinCaStatus, String> {
-    let dir = builtin_ca_dir(&app)?;
-    let path = dir.join("ca.pem");
-    Ok(BuiltinCaStatus {
-        exists: path.exists(),
-        dir: dir.to_string_lossy().into_owned(),
-        path: path.to_string_lossy().into_owned(),
-    })
-}
-
-/// 导出内置 CA（设备安装用）。不存在时先创建，因为「导出」本身就意味着用户要用它。
-#[tauri::command]
-pub fn export_builtin_ca(app: AppHandle, dest: String) -> Result<(), String> {
-    let dir = builtin_ca_dir(&app)?;
-    let ca = crate::tls::CertAuthority::load_or_create(&dir)?;
-    crate::tls::export_ca(&ca, Path::new(&dest))
-}
-
-/// 跑一条 `am start`，把「activity 不存在」也当失败。
-///
-/// `am start` 有时把 `Error: Activity not started` 打在输出里却仍然退出 0，只看退出码会把
-/// 「什么都没打开」误判成成功。
-fn am_start(adb: &Path, serial: &str, args: &[&str]) -> Result<(), String> {
-    let mut full: Vec<String> = ["-s", serial, "shell", "am", "start"]
-        .iter()
-        .map(|arg| arg.to_string())
-        .collect();
-    full.extend(args.iter().map(|arg| arg.to_string()));
-    let out = adb::run(adb, &full)?;
-    let lower = out.to_ascii_lowercase();
-    if lower.contains("error") || lower.contains("exception") {
-        return Err(out.trim().to_string());
-    }
-    Ok(())
-}
-
-/// 设备是否设了屏幕锁定（PIN / 图案 / 密码）。
-///
-/// Android 11+ 装用户 CA 的硬前提：没有安全锁屏时 `CertInstaller` 直接退出，用户只会看到
-/// 「点了没反应」。`locksettings get-disabled` 返回 `true` 即锁屏被禁用。查不到时不拦截 ——
-/// 让用户在系统界面里自己遇到，比被工具误判强。
-fn device_has_screen_lock(adb: &Path, serial: &str) -> bool {
-    let args: Vec<String> = ["-s", serial, "shell", "locksettings", "get-disabled"]
-        .iter()
-        .map(|arg| arg.to_string())
-        .collect();
-    match adb::run(adb, &args) {
-        Ok(out) => !out.trim().eq_ignore_ascii_case("true"),
-        Err(_) => true,
-    }
-}
-
-/// 把内置 CA 推到设备，并把人送到能装它的地方。
-///
-/// 三轮真机验证后的结论（这是一台定制 ROM 的平板，SDK 35）：
-/// - `am start -n com.android.certinstaller/.CertInstallerMain` → 弹「在"设置"中安装 CA 证书
-///   （由 Shell 提供）」，只有一个「关闭」，点了什么都不会发生；
-/// - 从文件管理器 / 系统文件选择器点同一个 `.crt` → 弹同一个框（文案变成「由文件提供」）；
-/// - `GET_CONTENT` 的结果需要回调接收方，而 `am` 早已退出，选择器只会关掉、什么也不装。
-///
-/// 也就是说这个 ROM 把 CA 安装锁死在「设置」内部，外部只能把文件放好并导航过去。所以这里
-/// 不再假装一键安装，只做三件确定有用的事：把文件放到 Download、检查锁屏前提、打开安全设置。
-///
-/// 推 **DER 内容 + `.crt` 后缀**：`.pem` 在不少 ROM 的 MimeTypeMap 里映射不到
-/// `application/x-x509-ca-cert`，用户从任何文件列表里都可能看不到它。
-#[tauri::command]
-pub fn install_ca_on_device(serial: String, app: AppHandle) -> Result<String, String> {
-    let serial = serial.trim().to_string();
-    if serial.is_empty() {
-        return Err("请先选择一台已授权的设备".to_string());
-    }
-    let adb_path = require_adb()?;
-    let dir = builtin_ca_dir(&app)?;
-    let _ca = crate::tls::CertAuthority::load_or_create(&dir)?;
-    // `load_or_create` 保证 ca.der 存在；推 DER 而不是 PEM，见函数注释。
-    let local = dir.join("ca.der");
-    if !local.exists() {
-        return Err("CA 证书文件缺失，请重新打开面板后再试".to_string());
-    }
-
-    const REMOTE: &str = "/sdcard/Download/loglens-ca.crt";
-    let push = [
-        "-s".to_string(),
-        serial.clone(),
-        "push".to_string(),
-        local.to_string_lossy().into_owned(),
-        REMOTE.to_string(),
-    ];
-    adb::run(&adb_path, &push).map_err(|e| format!("推送证书到设备失败: {e}"))?;
-
-    let locked = device_has_screen_lock(&adb_path, &serial);
-    // 这台设备的安全入口是 Safety Center；与凭据相关的入口都在它下面。
-    am_start(
-        &adb_path,
-        &serial,
-        &["-a", "android.settings.SECURITY_SETTINGS"],
-    )?;
-
-    if locked {
-        Ok(format!(
-            "证书已放到 Download。请进「加密与凭据 → 安装证书 → CA 证书」，选 loglens-ca.crt 并确认"
-        ))
-    } else {
-        Ok(format!(
-            "证书已放到 Download，但设备没有设置屏幕锁定 —— Android 要求先设 PIN/图案/密码，否则证书装不上。已在安全页：先点「设置屏幕锁定」，再进「加密与凭据 → 安装证书」选 loglens-ca.crt"
-        ))
-    }
-}
-
-
-/// Set the device-wide HTTP proxy for the MITM route. The guard is dropped (which clears
-/// the device proxy) on `restore_device_proxy`, `close`, or app exit.
+/// Set the device-wide HTTP proxy by hand — the path for Charles / Fiddler and other
+/// external capture tools. The guard is dropped (which clears the device proxy) on
+/// `restore_device_proxy`, `close`, or app exit.
 #[tauri::command]
 pub fn configure_device_proxy(
     serial: String,

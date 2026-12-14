@@ -47,8 +47,13 @@ Only device selection and the active tool live in the global store.
   `ipc.startCdpCapture`, ...). Each wrapper returns a typed `Promise`.
 - The store applies responses; components normally call store actions
   (`refresh`, `loadMore`, `startDeviceStream`) rather than IPC directly.
-- Long-running backend work is polled, not pushed, except import progress:
+- Long-running backend work is polled, not pushed, except import progress and device
+  presence:
   - Import progress: `ipc.onOpenProgress(handler)` returns an `unlisten` function.
+  - Device presence: `ipc.onDevicePresence(handler)` fires when adb reports a device change.
+    The event is only a signal — its serial carries an adb-specific prefix, so the store must
+    re-read the authoritative list with `refreshDevices()` before matching workspaces.
+    Subscribe once in `App.vue`; gate concurrent refreshes with `deviceRefreshSeq`.
   - Live log capture: `pollDeviceStream` every `STREAM_POLL_MS = 800`.
   - Network capture: `pollNetworkCapture` on the same 800ms cadence.
 - Handle `unknown` errors with `errorMessage(e)` from `lib/ipc.ts`; never `String(e)` inline.

@@ -14,9 +14,16 @@ import ErrorLogPanel from './components/ErrorLogPanel.vue'
 import JsonFormatPanel from './components/JsonFormatPanel.vue'
 import ProxyServerPanel from './components/ProxyServerPanel.vue'
 import UpdatePanel from './components/UpdatePanel.vue'
-import { deviceOp, init, loadFile, store } from './stores/session'
+import {
+  deviceOp,
+  init,
+  loadFile,
+  startDevicePresenceWatch,
+  store
+} from './stores/session'
 
 let unlistenDrop: (() => void) | null = null
+let unlistenDevicePresence: (() => void) | null = null
 
 /** 当前设备里选中的工具；不在设备工作区时为空。 */
 const currentOp = computed<string>(() =>
@@ -92,6 +99,7 @@ const sourceTitle = computed<string>(() => {
 onMounted(async () => {
   await init()
   if (!store.tauriReady) return
+  unlistenDevicePresence = await startDevicePresenceWatch()
   try {
     // Native drag & drop gives us real absolute paths (HTML5 File objects do not).
     unlistenDrop = await getCurrentWebview().onDragDropEvent((event: unknown) => {
@@ -107,6 +115,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   unlistenDrop?.()
+  unlistenDevicePresence?.()
 })
 </script>
 

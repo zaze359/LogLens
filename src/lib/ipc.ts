@@ -7,10 +7,10 @@ import type {
   AdbDevice,
   AdbExecOutput,
   AdbStatus,
-  BuiltinCaStatus,
   DeviceCaptureOptions,
   DeviceFile,
   DeviceOverview,
+  DevicePresenceEvent,
   DeviceScreenshot,
   ErrorRecord,
   FileInfo,
@@ -96,6 +96,10 @@ export const ipc = {
 
   adbStatus: () => call<AdbStatus>('adb_status'),
   listAdbDevices: () => call<AdbDevice[]>('list_adb_devices'),
+
+  /** 设备列表变化信号；payload 里的 serial 不可用于匹配工作区，收到后重新拉权威列表。 */
+  onDevicePresence: (handler: (event: DevicePresenceEvent) => void) =>
+    listen<DevicePresenceEvent>('device-presence-changed', (event) => handler(event.payload)),
 
   // --- 设备控制 ---
   /** 任意 adb 子命令；args 不含 `-s <serial>`，后端统一绑定设备。 */
@@ -222,9 +226,6 @@ export const ipc = {
     call<NetworkSessionInfo>('start_cdp_capture', { options: plain(options) }),
   startProxyCapture: (options: ProxyCaptureOptions) =>
     call<NetworkSessionInfo>('start_proxy_capture', { options: plain(options) }),
-  builtinCaStatus: () => call<BuiltinCaStatus>('builtin_ca_status'),
-  exportBuiltinCa: (dest: string) => call<void>('export_builtin_ca', { dest }),
-  installCaOnDevice: (serial: string) => call<string>('install_ca_on_device', { serial }),
   pollNetworkCapture: (id: string) =>
     call<NetworkPollResult>('poll_network_capture', { id }),
   queryNetworkRequests: (id: string) =>

@@ -373,6 +373,11 @@ the two timelines share only `timeKey` (`HH:MM:SS.mmm`) for later correlation.
    pages differently, the UI silently breaks. Change both sides together.
 6. **Optimistic device state is not reality.** A proxy/forward left on the device outlives the
    process. Cleanup must be reachable from every shutdown path, and startup must self-heal.
+7. **`adb track-devices` serials are not device ids.** Its output prefixes USB serials with
+   4 hex digits (`0014` + `07724S000011`) that change between adb server sessions, and batches
+   have no blank-line delimiter. Treat such events as a "list changed" signal only: re-read
+   the authoritative serial with `list_adb_devices` (`adb devices -l`) before matching a
+   device workspace or deciding which device to notify about.
 
 ### Checklist: Adding A Command Or Wire Field (LogAnalyse)
 

@@ -2,6 +2,7 @@ mod adb;
 mod builtin;
 mod cdp;
 mod commands;
+mod device_monitor;
 mod config_store;
 mod error_log;
 mod livecontrol;
@@ -15,7 +16,6 @@ mod rules;
 mod screenrecord;
 mod session;
 mod stream;
-mod tls;
 
 use session::AppState;
 use tauri::{Manager, RunEvent, WindowEvent};
@@ -83,9 +83,6 @@ pub fn run() {
             commands::stop_network_capture,
             commands::close_network_capture,
             commands::import_network_capture,
-            commands::builtin_ca_status,
-            commands::export_builtin_ca,
-            commands::install_ca_on_device,
             commands::configure_device_proxy,
             commands::restore_device_proxy,
             commands::start_proxy_server,
@@ -113,6 +110,8 @@ pub fn run() {
             error_log::record_flow("app.start", "应用启动", "");
             // 清理上次异常退出遗留的超大响应体副本（超过一天视为孤儿）。
             proxy::cleanup_stale_bodies();
+            // 设备连接状态订阅：adb 缺失时静默降级，前端手动刷新路径不变。
+            device_monitor::start(app.handle());
             let healed = netcapture::heal_stale_proxies();
             if !healed.is_empty() {
                 error_log::flow_echo("proxy.heal", "启动自愈", &healed);
@@ -128,6 +127,7 @@ pub fn run() {
                 WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed
             ) {
                 window.state::<AppState>().stop_all_streams();
+                device_monitor::stop();
             }
         })
         .build(tauri::generate_context!())
@@ -135,6 +135,7 @@ pub fn run() {
         .run(|app, event| {
             if let RunEvent::Exit = event {
                 app.state::<AppState>().stop_all_streams();
+                device_monitor::stop();
             }
         });
 }

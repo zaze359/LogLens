@@ -129,6 +129,17 @@ export interface AdbDevice {
   transportId: string
 }
 
+/** `adb track-devices` 的一行。serial 可能带十六进制前缀，只作诊断展示，不可用于匹配设备。 */
+export interface DevicePresence {
+  serial: string
+  state: string
+}
+
+/** 设备列表变化信号。权威列表仍由 `listAdbDevices` 获取。 */
+export interface DevicePresenceEvent {
+  devices: DevicePresence[]
+}
+
 /** 一次 adb 调用的输出。shell 的提示常写在 stderr，不能和 stdout 混为一谈。 */
 export interface AdbExecOutput {
   stdout: string
@@ -452,7 +463,7 @@ export interface DeviceEvidence {
 }
 
 export interface CaptureRoute {
-  /** cdp | mitm-root | mitm-debug | proxy-metadata */
+  /** cdp | proxy-metadata */
   id: string
   label: string
   httpsPlaintext: boolean
@@ -483,16 +494,6 @@ export interface ProxyCaptureOptions {
   serial: string
   /** 0 = 用默认端口 */
   port: number
-  /** 内建 MITM 允许解密的域名（精确或 *. 通配）；空数组 = 只记元数据 */
-  decryptHosts: string[]
-}
-
-/** 内建 MITM 的 CA 状态，镜像 `commands::BuiltinCaStatus`。 */
-export interface BuiltinCaStatus {
-  dir: string
-  path: string
-  /** 是否已生成；未生成时首次导出/启动解密会创建 */
-  exists: boolean
 }
 
 export interface NetworkSessionInfo {
