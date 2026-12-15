@@ -83,7 +83,6 @@ pub fn run() {
             commands::stop_network_capture,
             commands::close_network_capture,
             commands::import_network_capture,
-            commands::configure_device_proxy,
             commands::restore_device_proxy,
             commands::start_proxy_server,
             commands::stop_proxy_server,

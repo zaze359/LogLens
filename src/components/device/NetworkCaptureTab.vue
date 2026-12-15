@@ -11,8 +11,7 @@ import type {
   NetworkPollResult,
   NetworkRequest,
   NetworkSessionInfo,
-  ProbeReport,
-  ProxyState
+  ProbeReport
 } from '../../types'
 
 /**
@@ -71,10 +70,6 @@ const bodyLoadTotal = ref(0)
 /** 换选中行时作废旧读取，避免上一行的分页结果拼进新行。 */
 let bodyReadSeq = 0
 
-const proxyInput = ref('')
-const proxyState = ref<ProxyState | null>(null)
-const showAdvanced = ref(false)
-
 /**
  * The device that currently owns the proxy / CDP forward. The dialog can switch its picker
  * while a capture is live, so cleanup must target the device the work was started on, not
@@ -82,7 +77,6 @@ const showAdvanced = ref(false)
  * the real one pointing at a dead port.
  */
 const boundSerial = ref('')
-const restoreTarget = computed(() => boundSerial.value || props.serial)
 
 /** Empty for CONNECT rows (undecrypted tunnels), which hide the copy button. */
 const curlText = computed(() => (selected.value ? toCurl(selected.value) : ''))
@@ -155,8 +149,7 @@ const canStartProxy = computed(
     props.connected &&
     proxyLive.value &&
     !proxyRunning.value &&
-    !busy.value &&
-    !proxyState.value?.active
+    !busy.value
 )
 /** 空表引导文案只提当前在跑的通道，否则只开原生采集的人会被 H5 的说法带偏。 */
 const emptyHint = computed(() => {
@@ -197,7 +190,6 @@ const proxyStartHint = computed(() => {
   if (!props.connected) return '设备已断开，重连后才能开始新的采集'
   // 代理是独立功能：没开启时引导用户先去开，而不是替用户偷偷拉起一个监听。
   if (!proxyLive.value) return '请先在左侧「网络代理」里开启代理，再开始原生接口采集'
-  if (proxyState.value?.active) return '设备上已有手动代理，先在「手动代理设置」里点「清空」再开始'
   return ''
 })
 
@@ -884,26 +876,6 @@ async function clearRequests(): Promise<void> {
   }
 }
 
-async function configureProxy(): Promise<void> {
-  error.value = ''
-  try {
-    proxyState.value = await ipc.configureDeviceProxy(props.serial, proxyInput.value)
-    if (proxyState.value?.active) boundSerial.value = props.serial
-  } catch (e) {
-    error.value = errorMessage(e)
-  }
-}
-
-async function restoreProxy(): Promise<void> {
-  error.value = ''
-  try {
-    proxyState.value = await ipc.restoreDeviceProxy(restoreTarget.value)
-    if (!proxyState.value?.active) boundSerial.value = ''
-  } catch (e) {
-    error.value = errorMessage(e)
-  }
-}
-
 /** 完整 URL 单独复制：详情里的 URL 会换行，选起来费劲，一键拿原文。 */
 async function copyUrl(): Promise<void> {
   const text = selected.value?.url
@@ -999,11 +971,11 @@ async function shutdown(): Promise<void> {
   await closeAll()
   // Nothing was ever applied on this device: skip the restore entirely rather than run
   // `settings` writes against a device this tab never touched.
-  const target = boundSerial.value || (proxyState.value?.active ? props.serial : '')
+  const target = boundSerial.value
   boundSerial.value = ''
   if (!target) return
   try {
-    proxyState.value = await ipc.restoreDeviceProxy(target)
+    await ipc.restoreDeviceProxy(target)
   } catch {
     // ProxyGuard::drop is the final safety net.
   }
@@ -1030,7 +1002,6 @@ watch(
       // Everything below belongs to the device we just left.
       report.value = null
       error.value = ''
-      proxyState.value = null
       // The open detail panel shows a request from the previous device.
       selected.value = null
     }
@@ -1054,7 +1025,7 @@ onBeforeUnmount(() => {
   // store reset). Best effort only: an IPC may not get out while the webview is
   // being torn down. The Rust CloseRequested/Exit hooks and the proxy journal are
   // the real guarantee that the device is never left pointing at a dead port.
-  const target = boundSerial.value || (proxyState.value?.active ? props.serial : '')
+  const target = boundSerial.value
   void closeAll()
   if (target) void ipc.restoreDeviceProxy(target).catch(() => {})
 })
@@ -1339,28 +1310,6 @@ defineExpose({ shutdown, isCapturing: running })
               </tr>
             </tbody>
           </table>
-        </div>
-
-        <!-- 手动代理：给 Charles / Fiddler 这类外部工具用，与内建代理采集互斥 -->
-        <div class="net-advanced">
-          <button class="btn btn-ghost btn-sm" @click="showAdvanced = !showAdvanced">
-            {{ showAdvanced ? '收起' : '展开' }} · 手动代理设置（外部抓包工具）
-          </button>
-          <div v-if="showAdvanced" class="net-advanced-body">
-            <div class="form-row">
-              <span class="form-label">代理</span>
-              <input v-model="proxyInput" class="select mono" style="flex: 1" placeholder="例如 10.0.0.2:8080" />
-              <button class="btn btn-sm" :disabled="!serial || !proxyInput" @click="configureProxy">设置</button>
-              <button class="btn btn-sm" :disabled="!proxyState?.active" @click="restoreProxy">清空</button>
-            </div>
-            <p class="empty-hint">
-              这里是给 Charles / Fiddler 等外部工具手动指向设备用的；上面「原生接口采集」会自动设置代理，停止时统一清空为直连，两者不要同时用。
-              Android 7+ 的 release 包不信任用户 CA，HTTPS 明文仍取决于证书条件。
-            </p>
-            <p v-if="proxyState?.active" class="empty-hint warn mono">
-              当前生效：{{ proxyState.proxy }}（此前设备代理：{{ proxyState.original || '无' }}）
-            </p>
-          </div>
         </div>
       </template>
 

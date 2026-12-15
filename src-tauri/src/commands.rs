@@ -17,7 +17,7 @@ use crate::screenrecord::{ScreenRecordResult, ScreenRecordStatus, ScreenRecordin
 use crate::session::{AppState, LogSession, NetworkSession};
 use crate::stream::DeviceStream;
 use crate::{
-    netcapture::{self, AnyCapture, NetworkCapture, ProxyGuard},
+    netcapture::{self, AnyCapture, NetworkCapture},
     netprobe, network,
     proxy::{body_file_path, proxy_status, remove_body, ProxyCapture},
 };
@@ -1858,35 +1858,9 @@ pub fn import_network_capture(
     Ok(info)
 }
 
-/// Set the device-wide HTTP proxy by hand — the path for Charles / Fiddler and other
-/// external capture tools. The guard is dropped (which clears the device proxy) on
-/// `restore_device_proxy`, `close`, or app exit.
-#[tauri::command]
-pub fn configure_device_proxy(
-    serial: String,
-    proxy: String,
-    state: State<'_, AppState>,
-) -> Result<ProxyState, String> {
-    let serial = serial.trim().to_string();
-    let adb_path = require_adb()?;
-    let mut guards = state
-        .proxy_guards
-        .lock()
-        .map_err(|e| format!("状态锁异常: {e}"))?;
-    if let Some(mut previous) = guards.remove(&serial) {
-        previous.restore()?;
-    }
-    let guard = ProxyGuard::apply(&adb_path, &serial, &proxy)?;
-    let applied = ProxyState {
-        serial: serial.clone(),
-        proxy: guard.applied().to_string(),
-        original: guard.original().to_string(),
-        active: true,
-    };
-    guards.insert(serial, guard);
-    Ok(applied)
-}
-
+/// Clear a device's HTTP proxy: used by native-capture shutdown and as the
+/// crash-recovery path (no in-memory guard → restore unconditionally). The manual
+/// "set a proxy by hand" command was removed; only cleanup remains.
 #[tauri::command]
 pub fn restore_device_proxy(
     serial: String,

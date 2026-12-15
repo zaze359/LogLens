@@ -618,11 +618,42 @@ export async function refreshProxyServer(): Promise<void> {
   syncProxyServerTimer()
 }
 
-export async function startProxyServer(): Promise<void> {
-  const status = await ipc.startProxyServer(0)
+/** 代理监听端口：与后端 `commands.rs` 的 `PROXY_PORT` 默认值保持一致。 */
+export const DEFAULT_PROXY_PORT = 18999
+const PROXY_PORT_KEY = 'loglens.proxy.port'
+
+/** 读取用户上次指定的端口；非法或缺失时回退到默认端口。 */
+export function loadProxyPort(): number {
+  try {
+    const raw = localStorage.getItem(PROXY_PORT_KEY)
+    if (raw === null) return DEFAULT_PROXY_PORT
+    const n = Number(raw)
+    return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : DEFAULT_PROXY_PORT
+  } catch {
+    return DEFAULT_PROXY_PORT
+  }
+}
+
+/** 记住用户指定的端口，下次启动直接沿用。 */
+export function saveProxyPort(port: number): void {
+  try {
+    localStorage.setItem(PROXY_PORT_KEY, String(port))
+  } catch {
+    // 隐私模式 / 存储不可用：端口只在本次会话生效，不影响代理本身。
+  }
+}
+
+/**
+ * 开启代理。`port` 由用户手动指定（0 视为默认值，兼容旧调用）。
+ * 端口是否被占用由后端决定：被占用时后端会退到系统分配端口并在 status.port 回报，
+ * 面板据此识别「指定端口 ≠ 实际端口」并提示用户换端口。
+ */
+export async function startProxyServer(port: number = DEFAULT_PROXY_PORT): Promise<void> {
+  const wanted = port === 0 ? DEFAULT_PROXY_PORT : port
+  const status = await ipc.startProxyServer(wanted)
   store.proxyServer = status
   syncProxyServerTimer()
-  reportClientFlow('proxy.server', '网络代理已开启', `endpoint=${status.endpoint}`)
+  reportClientFlow('proxy.server', '网络代理已开启', `endpoint=${status.endpoint} want=${wanted} actual=${status.port}`)
 }
 
 export async function stopProxyServer(): Promise<void> {

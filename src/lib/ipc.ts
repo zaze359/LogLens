@@ -237,8 +237,7 @@ export const ipc = {
   closeNetworkCapture: (id: string) => call<void>('close_network_capture', { id }),
   importNetworkCapture: (path: string) =>
     call<NetworkSessionInfo>('import_network_capture', { path }),
-  configureDeviceProxy: (serial: string, proxy: string) =>
-    call<ProxyState>('configure_device_proxy', { serial, proxy }),
+  // 设备代理的清理（崩溃恢复 / 关闭工作区兜底）。手动设置入口已移除。
   restoreDeviceProxy: (serial: string) =>
     call<ProxyState>('restore_device_proxy', { serial }),
 

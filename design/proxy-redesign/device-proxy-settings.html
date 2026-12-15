@@ -1,0 +1,332 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>LogLens · 设备手动代理设置优化稿</title>
+<style>
+/* 设计契约 token —— 与第一屏完全一致 */
+:root{
+  color-scheme: dark;
+  --bg:#0d1117; --bg-1:#131a23; --bg-2:#19222d; --bg-3:#212c39;
+  --border:#2b3746; --border-soft:#212b37;
+  --text:#e6edf3; --text-dim:#9aa9bb; --text-faint:#64748b;
+  --accent:#38bdf8; --accent-2:#6366f1; --accent-soft:rgba(56,189,248,.14);
+  --ok:#34d399; --ok-soft:rgba(52,211,153,.12);
+  --warning:#fbbf24; --warning-soft:rgba(251,191,36,.12);
+  --danger:#f87171; --danger-soft:rgba(248,113,113,.12);
+  --r-sm:6px; --r-md:10px;
+  --font:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+}
+*{box-sizing:border-box;}
+html,body{height:100%;margin:0;}
+body{font-family:var(--font);font-size:13px;color:var(--text);
+  background:radial-gradient(1200px 620px at 50% -10%,rgba(56,189,248,.08),transparent 60%),#090d13;
+  min-height:100vh;display:flex;flex-direction:column;align-items:center;padding:26px 20px 48px;}
+.mono{font-family:var(--mono);} svg{display:block;}
+.review-bar{width:min(1080px,100%);display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding:0 4px 16px;}
+.review-title{font-size:15px;font-weight:700;letter-spacing:.2px;}
+.review-title small{font-weight:400;color:var(--text-faint);font-size:12px;margin-left:8px;}
+.review-tag{font-size:11px;color:var(--accent);border:1px solid rgba(56,189,248,.4);background:var(--accent-soft);padding:2px 9px;border-radius:999px;}
+.state-switch{margin-left:auto;display:flex;align-items:center;gap:6px;flex-wrap:wrap;}
+.state-switch .lbl{font-size:11px;color:var(--text-faint);}
+.sbtn{height:28px;padding:0 11px;font-size:12px;border-radius:var(--r-sm);border:1px solid var(--border);background:var(--bg-2);color:var(--text-dim);transition:.15s;}
+.sbtn:hover{background:var(--bg-3);color:var(--text);} .sbtn:focus-visible{outline:2px solid var(--accent);outline-offset:2px;}
+.sbtn.on{background:var(--accent-soft);border-color:var(--accent);color:var(--accent);}
+.page-nav{width:min(1080px,100%);display:flex;gap:8px;padding:0 4px 12px;}
+.page-nav a{font-size:11.5px;color:var(--text-dim);text-decoration:none;border:1px solid var(--border);background:var(--bg-2);padding:5px 12px;border-radius:999px;}
+.page-nav a.cur{color:var(--accent);border-color:rgba(56,189,248,.4);background:var(--accent-soft);}
+
+.app-window{width:min(1080px,100%);background:var(--bg-1);border:1px solid var(--border);border-radius:12px;box-shadow:0 30px 80px rgba(0,0,0,.55),0 2px 0 rgba(255,255,255,.02) inset;overflow:hidden;}
+.titlebar{height:40px;display:flex;align-items:center;gap:12px;padding:0 14px;background:var(--bg-1);border-bottom:1px solid var(--border);}
+.traffic{display:flex;gap:7px;}.traffic i{width:11px;height:11px;border-radius:50%;display:block;}
+.traffic i:nth-child(1){background:#ff5f57;}.traffic i:nth-child(2){background:#febc2e;}.traffic i:nth-child(3){background:#28c840;}
+.titlebar .appname{font-size:12px;color:var(--text-dim);font-weight:600;}
+.shell{display:flex;min-height:720px;}
+.rail{flex:none;width:210px;background:var(--bg-1);border-right:1px solid var(--border);padding:14px 10px;display:flex;flex-direction:column;gap:4px;}
+.brand{display:flex;align-items:center;gap:9px;padding:2px 8px 16px;font-size:14px;font-weight:700;}
+.brand-mark{width:24px;height:24px;border-radius:6px;display:grid;place-items:center;background:linear-gradient(135deg,var(--accent),var(--accent-2));color:#06121d;font-weight:800;font-size:13px;}
+.nav{display:flex;align-items:center;gap:10px;height:34px;padding:0 10px;border-radius:7px;color:var(--text-dim);font-size:12.5px;border:1px solid transparent;}
+.nav svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round;}
+.nav.group-on{color:var(--text);background:var(--bg-2);}
+.subnav{padding:2px 0 6px 18px;display:flex;flex-direction:column;gap:2px;}
+.subnav button{display:flex;align-items:center;gap:8px;height:28px;padding:0 9px;border:1px solid transparent;border-radius:6px;background:transparent;color:var(--text-dim);font-size:11.5px;text-align:left;}
+.subnav button svg{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round;}
+.subnav button.on{background:var(--accent-soft);border-color:rgba(56,189,248,.35);color:var(--accent);}
+.subnav button:hover{color:var(--text);}
+.rail-foot{margin-top:auto;padding:10px 8px 2px;border-top:1px solid var(--border-soft);font-size:10.5px;color:var(--text-faint);}
+.stage{flex:1;min-width:0;background:var(--bg);padding:22px 26px 30px;overflow:auto;}
+.crumb{font-size:11.5px;color:var(--text-faint);margin-bottom:14px;}.crumb b{color:var(--text-dim);font-weight:500;}
+.devhead{display:flex;align-items:center;gap:12px;margin-bottom:18px;}
+.devhead h1{font-size:18px;font-weight:700;margin:0;}
+.devhead .online{display:inline-flex;align-items:center;gap:6px;font-size:11px;color:var(--ok);}
+.devhead .online i{width:7px;height:7px;border-radius:50%;background:var(--ok);}
+
+/* 采集状态条：让互斥关系显式化 */
+.capture-bar{display:flex;align-items:center;gap:12px;padding:13px 15px;border:1px solid var(--border);border-radius:var(--r-sm);background:var(--bg-1);margin-bottom:14px;}
+.capture-bar .ci{width:34px;height:34px;border-radius:9px;flex:none;display:grid;place-items:center;background:var(--bg-3);color:var(--text-dim);}
+.capture-bar .ci svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round;}
+.capture-bar .ct{font-size:12.5px;font-weight:600;color:var(--text);}
+.capture-bar .cd{font-size:11px;color:var(--text-faint);margin-top:2px;}
+.capture-bar .btn{margin-left:auto;}
+
+/* 互斥提示：从一句话升级为显式联动状态 */
+.excl{display:flex;align-items:flex-start;gap:10px;padding:11px 14px;border-radius:var(--r-sm);font-size:11.5px;line-height:1.6;margin-bottom:14px;border:1px solid;}
+.excl svg{width:15px;height:15px;flex:none;margin-top:2px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;}
+.excl.info{background:var(--accent-soft);border-color:rgba(56,189,248,.35);color:#9fd8f3;}
+.excl.block{background:var(--warning-soft);border-color:rgba(251,191,36,.4);color:#f6d488;}
+
+/* 手动代理卡 —— 从折叠区底部提到主位，状态前置 */
+.mcard{border:1px solid var(--border);border-radius:var(--r-md);background:linear-gradient(180deg,var(--bg-2),var(--bg-1));padding:20px 22px;}
+.mcard-head{display:flex;align-items:center;gap:12px;margin-bottom:6px;}
+.mcard-head h2{font-size:15px;font-weight:700;margin:0;}
+.badge-ext{font-size:10px;color:var(--warning);border:1px solid rgba(251,191,36,.4);background:var(--warning-soft);padding:2px 9px;border-radius:999px;}
+.mcard-sub{font-size:12px;color:var(--text-dim);line-height:1.6;margin-bottom:18px;}
+
+/* 当前状态条 */
+.curstate{display:flex;align-items:center;gap:12px;padding:14px 15px;border-radius:var(--r-sm);border:1px solid var(--border);background:var(--bg);margin-bottom:18px;}
+.curstate .cs-orb{width:36px;height:36px;border-radius:10px;flex:none;display:grid;place-items:center;background:var(--bg-3);color:var(--text-faint);}
+.curstate .cs-orb svg{width:19px;height:19px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;}
+.curstate.is-on .cs-orb{background:var(--warning-soft);color:var(--warning);}
+.cs-label{font-size:10.5px;color:var(--text-faint);margin-bottom:3px;}
+.cs-value{font-size:13px;font-weight:600;color:var(--text);}
+.cs-value.off{color:var(--text-dim);font-weight:500;}
+.cs-value .mono{color:var(--warning);}
+.cs-detail{font-size:11px;color:var(--text-faint);margin-top:3px;}
+.curstate .cs-badge{margin-left:auto;font-size:10.5px;padding:3px 10px;border-radius:999px;border:1px solid var(--border);color:var(--text-faint);}
+.curstate.is-on .cs-badge{color:var(--warning);border-color:rgba(251,191,36,.45);background:var(--warning-soft);}
+
+/* 表单 */
+.fld-label{font-size:12px;color:var(--text-dim);font-weight:600;margin-bottom:8px;display:block;}
+.mrow{display:flex;gap:10px;align-items:center;flex-wrap:wrap;}
+.field{flex:1;min-width:220px;height:38px;padding:0 13px;font-family:var(--mono);font-size:13px;color:var(--text);background:var(--bg);border:1px solid var(--border);border-radius:var(--r-sm);outline:none;transition:.15s;}
+.field::placeholder{color:var(--text-faint);font-family:var(--font);}
+.field:focus{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-soft);}
+.field.bad{border-color:var(--danger);box-shadow:0 0 0 2px var(--danger-soft);}
+.field:disabled{opacity:.5;cursor:not-allowed;}
+.field-hint{font-size:11px;color:var(--text-faint);margin-top:7px;min-height:16px;}
+.field-hint.bad{color:#fca5a5;}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;height:38px;padding:0 16px;font-size:12.5px;border-radius:var(--r-sm);border:1px solid var(--border);background:var(--bg-2);color:var(--text);transition:.15s;white-space:nowrap;}
+.btn:disabled{opacity:.45;cursor:not-allowed;}
+.btn:hover:not(:disabled){background:var(--bg-3);border-color:#3d4c5f;}
+.btn:active:not(:disabled){transform:translateY(1px);}
+.btn:focus-visible{outline:2px solid var(--accent);outline-offset:2px;}
+.btn-primary{background:#0d5c7d;border-color:#1683ad;color:#eaf8ff;}
+.btn-primary:hover:not(:disabled){background:#11729b;border-color:var(--accent);}
+.btn-danger{background:var(--danger-soft);border-color:rgba(248,113,113,.55);color:#fca5a5;}
+.btn-danger:hover:not(:disabled){background:rgba(248,113,113,.2);border-color:var(--danger);}
+
+/* 还原说明 */
+.restore{display:none;align-items:flex-start;gap:9px;margin-top:16px;padding:11px 13px;border-radius:var(--r-sm);background:var(--bg);border:1px dashed var(--border);font-size:11.5px;color:var(--text-dim);line-height:1.6;}
+.restore.show{display:flex;}
+.restore svg{width:15px;height:15px;flex:none;margin-top:2px;fill:none;stroke:var(--accent);stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;}
+.restore .mono{color:var(--text);}
+
+.foot-note{display:flex;align-items:center;gap:8px;margin-top:18px;padding:12px 14px;border:1px dashed var(--border);border-radius:var(--r-sm);font-size:11.5px;color:var(--text-faint);line-height:1.6;}
+.foot-note svg{width:15px;height:15px;flex:none;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round;}
+.toast{position:fixed;left:50%;bottom:30px;transform:translate(-50%,20px);background:#0f1620;border:1px solid rgba(52,211,153,.5);color:var(--ok);padding:10px 16px;border-radius:999px;font-size:12px;opacity:0;pointer-events:none;transition:.25s;box-shadow:0 10px 30px rgba(0,0,0,.5);z-index:99;}
+.toast.show{opacity:1;transform:translate(-50%,0);}
+@media(max-width:760px){.rail{display:none;}.stage{padding:16px;}.state-switch{width:100%;margin-left:0;}}
+</style>
+</head>
+<body>
+
+<div class="review-bar">
+  <div>
+    <span class="review-title">② 设备手动代理设置 <small>抓包页 · 外部工具 Charles/Fiddler</small></span>
+    <span class="review-tag">评审预览</span>
+  </div>
+  <div class="state-switch">
+    <span class="lbl">切换状态：</span>
+    <button class="sbtn on" data-to="idle">直连（未设置）</button>
+    <button class="sbtn" data-to="set">已设置</button>
+    <button class="sbtn" data-to="invalid">格式错误</button>
+    <button class="sbtn" data-to="blocked">被采集占用</button>
+  </div>
+</div>
+<div class="page-nav">
+  <a href="proxy-settings.html">← ① 网络代理</a>
+  <a class="cur" href="#">② 设备手动代理（本页）</a>
+</div>
+
+<div class="app-window">
+  <div class="titlebar">
+    <div class="traffic"><i></i><i></i><i></i></div>
+    <span class="appname">LogLens · Pixel 8 Pro</span>
+  </div>
+  <div class="shell">
+    <aside class="rail">
+      <div class="brand"><span class="brand-mark">L</span> LogLens</div>
+      <div class="nav"><svg viewBox="0 0 20 20"><path d="M5.5 3h6l3 3v11h-9V3Z"/><path d="M11.5 3v3.5h3"/></svg>JSON 格式化</div>
+      <div class="nav group-on"><svg viewBox="0 0 20 20"><rect x="6" y="2.5" width="8" height="15" rx="2"/><path d="M8.5 5h3"/></svg>Pixel 8 Pro</div>
+      <div class="subnav">
+        <button><svg viewBox="0 0 20 20"><path d="M3.5 4.5h13M3.5 8h9M3.5 11.5h11M3.5 15h6"/></svg>日志</button>
+        <button class="on"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="6.5"/><path d="M3.6 10h12.8M10 3.5c2 2 2 11 0 13M10 3.5c-2 2-2 11 0 13"/></svg>网络请求</button>
+        <button><svg viewBox="0 0 20 20"><rect x="5.5" y="2.5" width="9" height="15" rx="2"/><path d="M8.5 5h3M8 14l1.8-1.8L8 10.4M11.5 14h1.5"/></svg>控制</button>
+      </div>
+      <div class="nav"><svg viewBox="0 0 20 20"><path d="M10 3 2.8 16h14.4L10 3Z"/><path d="M10 8v4M10 14h.01"/></svg>诊断日志</div>
+      <div class="rail-foot">日志仅在本地解析 · v1.4.2</div>
+    </aside>
+
+    <main class="stage">
+      <div class="crumb">工作区 / Pixel 8 Pro / <b>网络请求</b></div>
+      <div class="devhead">
+        <h1>网络请求</h1>
+        <span class="online"><i></i> 设备已连接 · 10.0.0.21</span>
+      </div>
+
+      <!-- 采集状态：显式呈现与手动代理的互斥 -->
+      <div class="capture-bar" id="captureBar">
+        <div class="ci"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="7"/><path d="M3 10h14"/></svg></div>
+        <div>
+          <div class="ct">原生接口采集</div>
+          <div class="cd" id="captureDesc">未运行 · 启动后会由应用自动给这台设备设代理</div>
+        </div>
+        <button class="btn" id="captureBtn">开始原生采集</button>
+      </div>
+
+      <div class="excl info" id="exclInfo">
+        <svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="7.5"/><path d="M10 9v5M10 6h.01"/></svg>
+        <span>手动代理与「原生接口采集」互斥：前者把你自己电脑上的外部工具地址写到设备，后者由应用自动设代理并清空还原。同一时间只能用一种。</span>
+      </div>
+      <div class="excl block" id="exclBlock" style="display:none">
+        <svg viewBox="0 0 20 20"><path d="M10 3 2.8 16h14.4L10 3Z"/><path d="M10 8v4M10 14h.01"/></svg>
+        <span>原生接口采集正在运行，无法手动设置代理。请先点上方「停止采集」——它会自动把设备代理还原为直连，再到这里设置。</span>
+      </div>
+
+      <!-- 手动代理卡 -->
+      <section class="mcard">
+        <div class="mcard-head">
+          <h2>手动代理设置</h2>
+          <span class="badge-ext">外部抓包工具</span>
+        </div>
+        <p class="mcard-sub">把 Charles / Fiddler 的地址手动写到这台设备，用它自己的证书抓 HTTPS。设置与清空都会实时作用到设备。</p>
+
+        <!-- 当前状态前置 -->
+        <div class="curstate" id="curstate">
+          <div class="cs-orb" id="csOrb"></div>
+          <div>
+            <div class="cs-label">设备当前代理</div>
+            <div class="cs-value off" id="csValue">直连（无代理）</div>
+            <div class="cs-detail" id="csDetail">设备当前没有配置 HTTP 代理</div>
+          </div>
+          <span class="cs-badge" id="csBadge">直连</span>
+        </div>
+
+        <label class="fld-label" for="proxyInput">代理地址（IP:端口）</label>
+        <div class="mrow">
+          <input class="field" id="proxyInput" type="text" placeholder="例如 10.0.0.2:8888" aria-describedby="fieldHint" />
+          <button class="btn btn-primary" id="setBtn">设置到设备</button>
+          <button class="btn btn-danger" id="clearBtn" disabled>清空还原</button>
+        </div>
+        <div class="field-hint" id="fieldHint">填写你电脑的局域网 IP 与外部工具监听端口，例如 10.0.0.2:8888</div>
+
+        <div class="restore" id="restoreNote">
+          <svg viewBox="0 0 20 20"><path d="M4 9a6 6 0 1 1 1.5 5"/><path d="M4 4v5h5"/></svg>
+          <span id="restoreText">清空时会自动还原到设备原本的设置。</span>
+        </div>
+      </section>
+
+      <div class="foot-note"><svg viewBox="0 0 20 20"><path d="M10 3 2.8 16h14.4L10 3Z"/><path d="M10 8v4M10 14h.01"/></svg>Android 7+ 的 release 包不信任用户安装的 CA，HTTPS 能否明文取决于证书条件。抓包内容含 token / Cookie 等凭据，请勿随意外发。</div>
+    </main>
+  </div>
+</div>
+
+<div class="toast" id="toast">已设置到设备</div>
+
+<script>
+const ICON={off:'<svg viewBox="0 0 20 20"><path d="M4 4l12 12"/><circle cx="10" cy="10" r="7"/></svg>',on:'<svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="7"/><path d="M3 10h14M10 3c2.2 2 2.2 12 0 14M10 3c-2.2 2-2.2 12 0 14"/></svg>'};
+const $=(s)=>document.querySelector(s);
+const curstate=$('#curstate'),csOrb=$('#csOrb'),csValue=$('#csValue'),csDetail=$('#csDetail'),csBadge=$('#csBadge');
+const input=$('#proxyInput'),hint=$('#fieldHint'),setBtn=$('#setBtn'),clearBtn=$('#clearBtn'),restoreNote=$('#restoreNote');
+let original=''; // 设备原本的代理设置（清空后还原到这里）
+let current='idle';
+
+const VALID=/^(\d{1,3}\.){3}\d{1,3}:\d{1,5}$/;
+function validAddr(v){if(!VALID.test(v))return false;const [ip,port]=v.split(':');const oct=ip.split('.').map(Number);if(oct.some(n=>n>255))return false;const p=Number(port);return p>=1&&p<=65535;}
+
+function render(key){
+  current=key;
+  const blocked=(key==='blocked');
+  document.querySelectorAll('.sbtn').forEach(b=>b.classList.toggle('on',b.dataset.to===key));
+  $('#exclBlock').style.display=blocked?'flex':'none';
+  $('#exclInfo').style.display=blocked?'none':'flex';
+  $('#captureDesc').textContent=blocked?'运行中 · 已自动给设备设好代理':'未运行 · 启动后会由应用自动给这台设备设代理';
+  $('#captureBtn').textContent=blocked?'停止采集':'开始原生采集';
+
+  if(key==='set'){
+    curstate.classList.add('is-on');
+    csOrb.innerHTML=ICON.on;
+    csValue.className='cs-value';
+    csValue.innerHTML='已设置 · <span class="mono">10.0.0.2:8888</span>';
+    csDetail.textContent='通过外部工具代理 · 应用内已记录原设置';
+    csBadge.textContent='代理中';
+    input.value='10.0.0.2:8888';
+    input.disabled=blocked;
+    clearBtn.disabled=blocked;
+    original='（无）';
+    restoreNote.classList.add('show');
+    $('#restoreText').innerHTML='清空后将还原到设备原本的设置：<span class="mono">'+original+'</span>。';
+    hint.className='field-hint';
+    hint.textContent='修改后点「设置到设备」覆盖当前代理';
+  }else{
+    curstate.classList.remove('is-on');
+    csOrb.innerHTML=ICON.off;
+    csValue.className='cs-value off';
+    csValue.textContent='直连（无代理）';
+    csDetail.textContent=blocked?'原生采集中，代理由应用托管':'设备当前没有配置 HTTP 代理';
+    csBadge.textContent=blocked?'采集托管':'直连';
+    input.value='';
+    input.disabled=blocked;
+    clearBtn.disabled=true;
+    restoreNote.classList.remove('show');
+    hint.className='field-hint';
+    hint.textContent='填写你电脑的局域网 IP 与外部工具监听端口，例如 10.0.0.2:8888';
+    if(key==='invalid'){
+      input.value='10.0.0.2';
+      input.classList.add('bad');
+      hint.className='field-hint bad';
+      hint.textContent='格式不完整：需要「IP:端口」，例如 10.0.0.2:8888';
+    }else{
+      input.classList.remove('bad');
+    }
+  }
+  setBtn.disabled=blocked;
+}
+
+input.addEventListener('input',()=>{
+  const v=input.value.trim();
+  input.classList.remove('bad');
+  if(!v){hint.className='field-hint';hint.textContent='填写你电脑的局域网 IP 与外部工具监听端口，例如 10.0.0.2:8888';return;}
+  if(validAddr(v)){hint.className='field-hint';hint.textContent='地址格式正确，点「设置到设备」生效';}
+  else{hint.className='field-hint bad';hint.textContent='需要完整的「IP:端口」，端口 1–65535';}
+});
+
+setBtn.addEventListener('click',()=>{
+  if(blockedNow())return;
+  const v=input.value.trim();
+  if(!validAddr(v)){input.classList.add('bad');hint.className='field-hint bad';hint.textContent='地址无效：请填「IP:端口」，例如 10.0.0.2:8888';toast('地址格式不正确');return;}
+  render('set');
+  csValue.innerHTML='已设置 · <span class="mono">'+v+'</span>';
+  toast('已设置到设备 · '+v);
+});
+clearBtn.addEventListener('click',()=>{
+  render('idle');
+  toast('设备代理已清空，还原为原设置');
+});
+$('#captureBtn').addEventListener('click',()=>{
+  if(current==='blocked'||current==='set'){
+    // 停止采集 / 演示回到非阻塞
+    render('idle');toast('原生采集已停止，代理已还原');
+  }else{
+    render('blocked');toast('原生采集已开始');
+  }
+});
+function blockedNow(){return current==='blocked';}
+let tt;function toast(m){const t=$('#toast');t.textContent=m;t.classList.add('show');clearTimeout(tt);tt=setTimeout(()=>t.classList.remove('show'),1900);}
+document.querySelectorAll('.sbtn').forEach(b=>b.addEventListener('click',()=>render(b.dataset.to)));
+render('idle');
+</script>
+</body>
+</html>

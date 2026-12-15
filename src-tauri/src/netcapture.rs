@@ -78,10 +78,6 @@ fn proxy_args(serial: &str, script: &str) -> Vec<String> {
 pub struct ProxyGuard {
     adb_path: PathBuf,
     serial: String,
-    /// The proxy the device had *before* this capture. Only shown in the UI: restore always
-    /// clears the proxy instead of writing this value back.
-    original_display: String,
-    applied: String,
     /// Distinguishes this application from a later capture on the same device, so a
     /// delayed restore retry cannot undo the newer capture's proxy.
     generation: u64,
@@ -584,19 +580,9 @@ impl ProxyGuard {
         Ok(Self {
             adb_path: adb_path.to_path_buf(),
             serial: serial.to_string(),
-            original_display,
-            applied: proxy.to_string(),
             generation: next_proxy_generation(serial),
             active: true,
         })
-    }
-
-    pub fn applied(&self) -> &str {
-        &self.applied
-    }
-
-    pub fn original(&self) -> &str {
-        &self.original_display
     }
 
     pub fn restore(&mut self) -> Result<(), String> {

@@ -463,10 +463,10 @@ npm run tauri build
 
 ```bash
 LOGLENS_JSONL=~/capture.jsonl mitmdump -s scripts/mitmproxy_jsonl.py -p 8080
-# 在面板「外部抓包工具」里填 <本机IP>:8080 → 复现问题 → 导入 capture.jsonl
+# 在手机的 WLAN 代理里手动指向 <本机IP>:8080 → 复现问题 → 导入 capture.jsonl
 ```
 
-外部工具导出的结果是唯一能拿到**原生接口 HTTPS 明文**的途径；面板里的手动代理入口就是给它们用的，与内建「原生接口采集」不要同时开，会抢同一个设备全局代理。
+外部工具导出的结果是唯一能拿到**原生接口 HTTPS 明文**的途径。工具的代理完全由应用托管（开原生采集自动设、停采集自动还原直连），不再提供手动写设备代理的入口——需要外部工具时，请直接在手机 WLAN 设置里填代理；用完记得改回直连。外部工具与内建「原生接口采集」不要同时用，它们会抢同一个设备全局代理。
 
 **复制 cURL**：选中任一请求，详情右上角「复制 cURL」会生成可直接粘贴到终端的命令（方法、URL、请求头、请求体）。自动跳过 `Host` / `Content-Length` / `Transfer-Encoding` / `Connection` / `Accept-Encoding` 这些由 curl 自行推导的字段；`CONNECT` 行（未解密的 HTTPS 隧道）不生成命令。请求头按原文复制，含真实 token / Cookie，粘贴到终端前请确认目标环境可信。
 
