@@ -2151,9 +2151,10 @@ export async function exportFilteredFile(): Promise<void> {
   if (!store.fileInfo || !store.tauriReady) return
   try {
     const base = store.fileInfo.fileName.replace(/\.[^.]+$/, '')
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
     const dest = await saveDialog({
       title: '导出筛选结果',
-      defaultPath: `${base}-filtered.log`,
+      defaultPath: `${base}-filtered-${stamp}.log`,
       filters: [{ name: '日志文件', extensions: ['log', 'txt'] }]
     })
     if (!dest) return
