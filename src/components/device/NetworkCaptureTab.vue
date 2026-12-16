@@ -24,6 +24,8 @@ const props = defineProps<{ serial: string; active: boolean; connected: boolean 
 
 const report = ref<ProbeReport | null>(null)
 const probing = ref(false)
+/** 体检改异步后，切设备/重连可能让旧体检在后面才回来；只接受最后一次发起的结果。 */
+let probeSeq = 0
 const busy = ref(false)
 /** 哪个通道正在启动/停止，让各通道的按钮只在自己的操作期间显示忙碌文案。 */
 const busyChannel = ref<'cdp' | 'proxy' | ''>('')
@@ -119,6 +121,51 @@ const proxyRunning = computed(() =>
     (c) => c.source === 'proxy' && !staleSources.value[c.source] && statuses.value[c.id]?.running
   )
 )
+/**
+ * 「注入代理」与「清除代理」是两个独立动作：
+ * 注入 = 把设备系统代理指向本机端点并开始原生采集；清除 = 还原直连（即使采集没在跑也能清）。
+ * 两者都可单独点击，不再互相绑定。
+ */
+type ProxyActionError = { kind: 'inject' | 'clear'; message: string }
+const proxyActionError = ref<ProxyActionError | null>(null)
+/** 本次会话里这台设备是否成功注入过代理；清除后据此显示「已清除」而不是「无需清除」。 */
+const proxyInjectedOnce = ref(false)
+/** 直接清除（采集未运行时的兜底路径）进行中。 */
+const clearingProxy = ref(false)
+const proxyEndpoint = computed(() => store.proxyServer?.endpoint || '未开启')
+const deviceProxy = computed(() => report.value?.evidence.proxy || '')
+const proxyLinkState = computed(() => {
+  if (proxyActionError.value?.kind === 'inject') {
+    return { badge: '注入代理失败', tone: 'err', detail: proxyActionError.value.message }
+  }
+  if (proxyActionError.value?.kind === 'clear') {
+    return { badge: '清除代理失败', tone: 'err', detail: proxyActionError.value.message }
+  }
+  if (clearingProxy.value) {
+    return { badge: '正在清除代理', tone: 'wait', detail: '正在把设备代理还原为直连' }
+  }
+  if (busyChannel.value === 'proxy' && busy.value) {
+    return proxyRunning.value
+      ? { badge: '正在清除代理', tone: 'wait', detail: '正在把设备代理还原为直连' }
+      : { badge: '正在注入代理', tone: 'wait', detail: `正在把设备系统代理指向 ${proxyEndpoint.value}` }
+  }
+  if (proxyRunning.value) {
+    return { badge: '已注入代理', tone: 'ok', detail: `设备代理 → ${proxyEndpoint.value}` }
+  }
+  if (report.value?.healedProxy) {
+    return { badge: '已自动清除代理', tone: 'ok', detail: report.value.healedProxy }
+  }
+  if (deviceProxy.value) {
+    return { badge: '设备代理已设置', tone: 'wait', detail: `设备当前代理：${deviceProxy.value}` }
+  }
+  if (proxyInjectedOnce.value) {
+    return { badge: '已清除代理', tone: 'ok', detail: '设备已恢复直连' }
+  }
+  if (!proxyLive.value) {
+    return { badge: '未注入代理', tone: '', detail: '开启左侧「网络代理」后可注入；设备残留代理可随时清除' }
+  }
+  return { badge: '未注入代理', tone: '', detail: '点击「注入代理」开始原生采集，可随时单独清除' }
+})
 const running = computed(() => cdpRunning.value || proxyRunning.value)
 const events = computed(() =>
   Object.values(statuses.value).reduce((sum, s) => sum + s.events, 0)
@@ -150,6 +197,14 @@ const canStartProxy = computed(
     proxyLive.value &&
     !proxyRunning.value &&
     !busy.value
+)
+/** 清除代理不依赖原生采集是否在跑：设备上只要还留着代理（包括上次会话残留）就能清。 */
+const canClearProxy = computed(
+  () =>
+    !!props.serial &&
+    props.connected &&
+    !busy.value &&
+    (proxyRunning.value || !!deviceProxy.value || proxyInjectedOnce.value)
 )
 /** 空表引导文案只提当前在跑的通道，否则只开原生采集的人会被 H5 的说法带偏。 */
 const emptyHint = computed(() => {
@@ -189,8 +244,17 @@ const proxyStartHint = computed(() => {
   if (!props.serial) return '先选择设备'
   if (!props.connected) return '设备已断开，重连后才能开始新的采集'
   // 代理是独立功能：没开启时引导用户先去开，而不是替用户偷偷拉起一个监听。
-  if (!proxyLive.value) return '请先在左侧「网络代理」里开启代理，再开始原生接口采集'
+  if (!proxyLive.value) return '请先在左侧「网络代理」里开启代理，再注入代理'
+  if (proxyRunning.value) return '已经注入代理并开始原生采集'
   return ''
+})
+const clearProxyHint = computed(() => {
+  if (!props.serial) return '先选择设备'
+  if (!props.connected) return '设备已断开，重连后才能清除代理'
+  if (proxyRunning.value) return '停止原生采集并把设备代理还原为直连'
+  if (deviceProxy.value) return `清除设备当前代理：${deviceProxy.value}`
+  if (proxyInjectedOnce.value) return '设备代理已清除'
+  return '设备当前没有代理可清除'
 })
 
 function formatSize(bytes: number): string {
@@ -507,20 +571,29 @@ const dragBand = computed(() => {
   return { left: from, width: to - from }
 })
 
-/** Re-running the probe is manual (it is slow), but switching devices invalidates it. */
-async function runProbe(): Promise<void> {
-  if (!canProbe.value) return
+/**
+ * 环境体检是异步命令：UI 不再等 adb/CDP，但结果返回时设备可能已经换了。
+ * `probeSeq` 递增后旧结果直接丢弃，避免把上一台设备的报告写进当前设备。
+ */
+async function runProbe(force = false): Promise<void> {
+  if (!force && !canProbe.value) return
+  const serial = props.serial
+  const seq = ++probeSeq
   probing.value = true
   error.value = ''
   report.value = null
   try {
     // A full dumpsys per package is slow; two dozen covers the apps people actually debug.
-    const packages = await ipc.listCapturePackages(props.serial)
-    report.value = await ipc.probeNetworkCapture(props.serial, packages.slice(0, 24))
+    const packages = await ipc.listCapturePackages(serial)
+    if (seq !== probeSeq || props.serial !== serial) return
+    const nextReport = await ipc.probeNetworkCapture(serial, packages.slice(0, 24))
+    if (seq !== probeSeq || props.serial !== serial) return
+    report.value = nextReport
   } catch (e) {
+    if (seq !== probeSeq || props.serial !== serial) return
     error.value = errorMessage(e)
   } finally {
-    probing.value = false
+    if (seq === probeSeq) probing.value = false
   }
 }
 
@@ -750,6 +823,7 @@ async function startProxy(): Promise<void> {
   busy.value = true
   busyChannel.value = 'proxy'
   error.value = ''
+  proxyActionError.value = null
   try {
     await prepareLive()
     const info = await ipc.startProxyCapture({
@@ -757,17 +831,121 @@ async function startProxy(): Promise<void> {
       port: 0
     })
     beginLive(info)
+    proxyInjectedOnce.value = true
+    proxyActionError.value = null
+    markDeviceProxy(store.proxyServer?.endpoint || '')
+    rememberNativeResume(props.serial, true)
     traceFlow('capture.ui.start', '已提示重启被测 App', {
       id: info.id,
       reason: '运行中的进程不继承新代理，已有连接也会复用直连'
     })
   } catch (e) {
     error.value = errorMessage(e)
+    proxyActionError.value = { kind: 'inject', message: error.value }
     traceFlow('capture.ui.start', '启动原生采集失败', { serial: props.serial, error: error.value })
   } finally {
     busy.value = false
     busyChannel.value = ''
   }
+}
+
+/** 体检报告里的设备代理是上一次探测的快照；本地写入/清除后同步改掉，避免旧值误导状态。 */
+function markDeviceProxy(value: string): void {
+  if (report.value) report.value.evidence.proxy = value
+}
+
+/**
+ * 清除代理：独立于注入动作。
+ * 原生采集在跑 → 停掉采集（ProxyGuard 还原）；没在跑但有残留代理 → 直接走恢复安全网清理。
+ */
+async function clearProxy(): Promise<void> {
+  if (!canClearProxy.value) return
+  error.value = ''
+  if (proxyRunning.value) {
+    clearingProxy.value = true
+    try {
+      await stopSource('proxy')
+    } finally {
+      clearingProxy.value = false
+    }
+    if (proxyActionError.value?.kind === 'clear') return
+    proxyInjectedOnce.value = true
+    markDeviceProxy('')
+    rememberNativeResume(props.serial, false)
+    traceFlow('capture.ui.clear', '停止采集并清除设备代理', { serial: props.serial })
+    void runProbe(true)
+    return
+  }
+  busy.value = true
+  busyChannel.value = 'proxy'
+  clearingProxy.value = true
+  try {
+    await ipc.restoreDeviceProxy(props.serial)
+    proxyActionError.value = null
+    proxyInjectedOnce.value = true
+    markDeviceProxy('')
+    rememberNativeResume(props.serial, false)
+    traceFlow('capture.ui.clear', '清除设备残留代理', { serial: props.serial })
+    void runProbe(true)
+  } catch (e) {
+    error.value = errorMessage(e)
+    proxyActionError.value = { kind: 'clear', message: error.value }
+  } finally {
+    clearingProxy.value = false
+    busy.value = false
+    busyChannel.value = ''
+  }
+}
+
+/** 已自动尝试恢复的 设备+端点，避免恢复失败后每次刷新都重复发起。 */
+let autoResumeKey = ''
+/** 记录用户上次开着原生采集的设备：拔线或客户端重开后仍能自动接回，只有显式清除/关闭会话才忘掉。 */
+const NATIVE_RESUME_KEY = 'loglens.native.resumeSerials'
+function resumeSerials(): string[] {
+  try {
+    const raw = localStorage.getItem(NATIVE_RESUME_KEY)
+    const list = raw ? (JSON.parse(raw) as unknown) : []
+    return Array.isArray(list) ? list.filter((v): v is string => typeof v === 'string') : []
+  } catch {
+    return []
+  }
+}
+function rememberNativeResume(serial: string, on: boolean): void {
+  if (!serial) return
+  const next = new Set(resumeSerials())
+  if (on) next.add(serial)
+  else next.delete(serial)
+  try {
+    localStorage.setItem(NATIVE_RESUME_KEY, JSON.stringify([...next]))
+  } catch {
+    // 存储不可用只影响跨重启恢复，不影响本次采集。
+  }
+}
+function wantsNativeResume(serial: string): boolean {
+  return !!serial && resumeSerials().includes(serial)
+}
+/**
+ * 设备上已经留着指向当前本机代理的代理（例如拔线、客户端重开后），
+ * 或上次原生采集的设备记录仍在时，重新连上/选中应自动接回原生采集，不需要用户再点一次。
+ */
+function maybeResumeNativeCapture(): void {
+  if (!props.active || !props.connected || !props.serial) return
+  if (proxyRunning.value || busy.value) return
+  if (!canStartProxy.value) return
+  const endpoint = store.proxyServer?.endpoint || ''
+  if (!endpoint) return
+  const wanted = wantsNativeResume(props.serial) || deviceProxy.value === endpoint
+  if (!wanted) return
+  const key = `${props.serial}|${endpoint}`
+  if (autoResumeKey === key) return
+  autoResumeKey = key
+  traceFlow('capture.ui.resume', '恢复上次原生采集', {
+    serial: props.serial,
+    endpoint,
+    deviceProxy: deviceProxy.value,
+    remembered: wantsNativeResume(props.serial)
+  })
+  void startProxy()
 }
 
 /** 每个通道的开始/停止在同一个按钮上切换；停掉一个不影响另一个。 */
@@ -802,7 +980,10 @@ async function stopSource(source: 'cdp' | 'proxy'): Promise<void> {
     if (Object.values(next).every((s) => !s.running)) stopPolling()
     if (failures.length > 0) {
       const channel = source === 'proxy' ? '原生采集' : 'H5 采集'
-      error.value = `停止${channel}时未能完成清理：${failures.join('；')}。可在设备代理区域检查并手动恢复。`
+      error.value = `停止${channel}时未能完成清理：${failures.join('；')}。请重连设备触发自动恢复。`
+      if (source === 'proxy') proxyActionError.value = { kind: 'clear', message: failures.join('；') }
+    } else if (source === 'proxy') {
+      proxyActionError.value = null
     }
   } finally {
     busy.value = false
@@ -828,7 +1009,8 @@ async function closeAll(): Promise<void> {
     failures: failures.length
   })
   if (failures.length > 0) {
-    error.value = `关闭采集时未能清空设备代理：${failures.join('；')}。可在设备代理区域手动清空。`
+    error.value = `关闭采集时未能清空设备代理：${failures.join('；')}。请重连设备触发自动恢复。`
+    proxyActionError.value = { kind: 'clear', message: failures.join('；') }
   }
 }
 
@@ -1002,18 +1184,43 @@ watch(
       // Everything below belongs to the device we just left.
       report.value = null
       error.value = ''
+      proxyActionError.value = null
+      proxyInjectedOnce.value = false
+      autoResumeKey = ''
       // The open detail panel shows a request from the previous device.
       selected.value = null
     }
     // No adb → the probe (dumpsys) cannot run. Keep the last report if one exists: it was
     // taken while the device was attached and is still the best information we have.
-    if (!connected) return
+    if (!connected) {
+      autoResumeKey = ''
+      return
+    }
     // Re-attached after being disconnected: the old report may be stale, probe again.
     const reconnected = previous?.[2] === false && connected === true
     if (report.value && !changed && !reconnected) return
-    await runProbe()
+    // 自动触发必须强跑：手动按钮在体检期间被 canProbe 挡住，但切设备/重连不能被旧任务占住。
+    await runProbe(true)
   },
   { immediate: true }
+)
+
+/**
+ * 设备代理已经指向本机当前代理时（拔线重连 / 客户端重开后重新选中设备），
+ * 自动接回原生采集，避免还要用户手点一次。
+ */
+watch(
+  () =>
+    [
+      report.value?.evidence.proxy,
+      store.proxyServer?.running,
+      store.proxyServer?.endpoint,
+      props.active,
+      props.connected
+    ] as const,
+  () => {
+    maybeResumeNativeCapture()
+  }
 )
 
 onBeforeUnmount(() => {
@@ -1047,7 +1254,7 @@ defineExpose({ shutdown, isCapturing: running })
         <span v-else-if="!connected" class="muted">设备已断开，无法读取环境；重新连接后会自动体检。</span>
         <span v-else class="muted">正在读取设备环境，用来判断两条采集通道是否可用。</span>
         <div class="spacer" />
-        <button class="btn btn-sm" :disabled="!canProbe || busy" @click="runProbe">
+        <button class="btn btn-sm" :disabled="!canProbe || busy" @click="runProbe()">
           {{ probing ? '体检中…' : report ? '重新体检' : '运行环境体检' }}
         </button>
       </div>
@@ -1066,23 +1273,23 @@ defineExpose({ shutdown, isCapturing: running })
         <!-- 采集控制：WebView 与原生可同时开，请求合并到同一张表 -->
         <div class="net-controls">
           <!-- 两个通道各自在同一个按钮上切换开始/停止；原生是高频主路径，未运行时保持 primary -->
+          <!-- 注入代理 / 清除代理是两个独立动作：注入会同时开始原生采集；清除不依赖采集在跑 -->
           <button
-            v-if="proxyRunning"
-            class="btn btn-sm btn-danger-ghost"
-            :disabled="busy"
-            title="停止原生接口采集并将设备代理清空为直连"
-            @click="stopSource('proxy')"
-          >
-            {{ busyChannel === 'proxy' ? '停止中…' : '停止原生采集' }}
-          </button>
-          <button
-            v-else
             class="btn btn-primary btn-sm"
             :disabled="!canStartProxy"
-            :title="proxyStartHint || undefined"
+            :title="proxyStartHint || '注入代理并开始原生接口采集：把设备系统代理指向本机端点'"
             @click="startProxy"
           >
-            {{ busyChannel === 'proxy' ? '连接中…' : '开始原生接口采集' }}
+            {{ busyChannel === 'proxy' && !proxyRunning ? '注入中…' : proxyRunning ? '已注入代理' : '注入代理' }}
+          </button>
+          <button
+            class="btn btn-sm"
+            :class="{ 'btn-danger-ghost': proxyRunning || !!deviceProxy }"
+            :disabled="!canClearProxy"
+            :title="clearProxyHint || undefined"
+            @click="clearProxy"
+          >
+            {{ clearingProxy || (busyChannel === 'proxy' && proxyRunning) ? '清除中…' : '清除代理' }}
           </button>
           <button
             v-if="cdpRunning"
@@ -1103,6 +1310,10 @@ defineExpose({ shutdown, isCapturing: running })
             {{ busyChannel === 'cdp' ? '连接中…' : '开始 H5 采集' }}
           </button>
           <button class="btn btn-sm" @click="pickCaptureFile">导入 HAR / JSONL</button>
+          <!-- 注入 / 清除代理就是原生采集的开始 / 停止，这里只跟一个状态说明 -->
+          <span class="native-proxy-state" :class="proxyLinkState.tone">
+            <i />{{ proxyLinkState.badge }} · {{ proxyLinkState.detail }}
+          </span>
           <div class="spacer" />
           <span v-if="running" class="live-hint">
             <span class="live-dot" />采集中 · {{ events }} 个事件
@@ -1124,12 +1335,12 @@ defineExpose({ shutdown, isCapturing: running })
         <p v-if="!proxyLive && !proxyRunning" class="net-start-hint">
           原生接口采集需要先用代理抓包。请先
           <button class="btn btn-sm btn-primary" @click="openProxyPanel">开启代理</button>
-          ，再回来开始原生接口采集；开启后设备会连接到代理显示的那个地址。
+          ，再回来点「注入代理」；开启后设备会连接到代理显示的那个地址。
         </p>
 
         <!-- 原生代理只影响新进程：已运行的 App 继续直连，是"开启后仍看不到"的常见原因 -->
         <p v-if="proxyRunning" class="net-start-hint">
-          原生采集已开启。如果被测 App 在此之前已经在运行，请<b>完全退出并重新打开它</b>；
+          原生采集已开启（已向设备注入代理）。如果被测 App 在此之前已经在运行，请<b>完全退出并重新打开它</b>；
           已运行的进程不会继承新代理，继续请求仍会直连。
         </p>
 

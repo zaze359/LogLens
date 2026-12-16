@@ -1384,25 +1384,40 @@ fn network_info(id: &str, session: &NetworkSession) -> NetworkSessionInfo {
 
 /// Third-party packages installed on the device, for the "which app do you want to
 /// inspect" picker in the network panel.
+///
+/// Runs on Tauri's blocking thread pool: `pm list packages` spawns adb and can take
+/// seconds, so it must not occupy the UI main thread.
 #[tauri::command]
-pub fn list_capture_packages(serial: String) -> Result<Vec<String>, String> {
-    let adb_path = require_adb()?;
-    Ok(netprobe::list_packages(&adb_path, serial.trim()))
+pub async fn list_capture_packages(serial: String) -> Result<Vec<String>, String> {
+    let serial = serial.trim().to_string();
+    tauri::async_runtime::spawn_blocking(move || -> Result<Vec<String>, String> {
+        let adb_path = require_adb()?;
+        Ok(netprobe::list_packages(&adb_path, &serial))
+    })
+    .await
+    .map_err(|e| format!("读取应用列表线程异常: {e}"))?
 }
 
 /// Read-only capability probe: which routes to HTTPS plaintext are open on this device.
+///
+/// The adb / CDP calls are synchronous and slow, so they run on Tauri's blocking pool
+/// instead of the UI main thread. A probe also heals a proxy left by a previous run,
+/// so reopening the panel recovers the device without needing an app restart.
 #[tauri::command]
-pub fn probe_network_capture(
+pub async fn probe_network_capture(
     serial: String,
     packages: Vec<String>,
 ) -> Result<netprobe::ProbeReport, String> {
-    let adb_path = require_adb()?;
-    // Re-running a probe also heals a proxy left by a previous run, so reopening
-    // the panel recovers the device without needing an app restart.
-    let healed = netcapture::heal_stale_proxies();
-    let mut report = netprobe::probe(&adb_path, serial.trim(), &packages)?;
-    report.healed_proxy = healed;
-    Ok(report)
+    let serial = serial.trim().to_string();
+    tauri::async_runtime::spawn_blocking(move || -> Result<netprobe::ProbeReport, String> {
+        let adb_path = require_adb()?;
+        let healed = netcapture::heal_stale_proxies();
+        let mut report = netprobe::probe(&adb_path, &serial, &packages)?;
+        report.healed_proxy = healed;
+        Ok(report)
+    })
+    .await
+    .map_err(|e| format!("设备环境体检线程异常: {e}"))?
 }
 
 /// One bounded checkpoint in the capture pipeline. The UI can show `streaming: true`

@@ -874,6 +874,18 @@ mark { background: rgba(250, 204, 21, .3); color: #ffe9a3; border-radius: 2px; }
 /* The healed-proxy notice is a warning: it stays visible, never behind a toggle. */
 .probe-healed { margin: 0 0 8px; color: var(--ok); font-size: 12px; }
 
+/* 原生采集控制行旁的一句话状态：注入 / 清除代理是两个独立动作，状态集中在这里表达。 */
+.native-proxy-state {
+  display: inline-flex; align-items: center; gap: 5px; margin-left: 2px;
+  color: var(--text-faint); font-size: 11px; line-height: 1.5;
+}
+.native-proxy-state i {
+  flex: none; width: 6px; height: 6px; border-radius: 50%; background: currentColor;
+}
+.native-proxy-state.ok { color: var(--ok); }
+.native-proxy-state.wait { color: var(--warning); }
+.native-proxy-state.err { color: var(--danger); }
+
 /* 能力边界：用户只关心支持 / 不支持，所以压成两行，不铺路线推理 */
 .net-capability { margin: 0 0 10px; padding-left: 18px; color: var(--text-dim); font-size: 12px; line-height: 1.7; }
 .net-start-hint {
